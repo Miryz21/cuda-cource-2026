@@ -140,17 +140,30 @@ Bank conflicts показаны изолированно: шаг строки, �
 
 ## Воспроизводимость
 
+### Данные
+
+Все входы генерируются `tests/gen_data.py` (формат: «M K N», затем `M` строк `A` по `K` чисел
+и `K` строк `B` по `N` чисел, FP32, пробельные разделители; seeds зафиксированы):
+
+- пример из задания `2 3 2` — встроен в `tests/run_checks.sh` (`data/example.txt`);
+- неполные тайлы 127×65×257 — seed 11, `uniform` (−10..10);
+- точные целые 64×64×64 (seed 5) и 33×17×65 (seed 6) — `--kind exact` (целые −3..3);
+- квадраты 256/512/1024/2048/3072 — seed 3, `uniform` (−10..10);
+- нулевые размерности `0 2 2`, `3 0 2`, `2 3 0` — встроенные строки в `tests/run_checks.sh`.
+
+### Полный запуск
+
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target submission
-bash tests/run_checks.sh
+bash tests/run_checks.sh   # самопроверка 2 3 2, неполные тайлы, точные целые, нули,
+                           # sweep 256/512/1024, банк-эксперимент
+bash tests/run_large.sh    # 2048³ и 3072³ (нужна свободная VRAM)
 ```
 
-`run_checks.sh` сам генерирует все входы (`tests/gen_data.py`, seeds зафиксированы;
-`--kind exact` — целые −3..3, по умолчанию `uniform` −10..10), прогоняет самопроверку задания
-(2 3 2), неполные тайлы 127×65·65×257, точные целые, нулевые размерности, sweep 256/512/1024
-(naive, tiled 16, tiled 32) и банк-эксперимент; каждый прогон сверяется с FP64-эталоном через
-`tests/verify.py`. Логи: `results/perf_sq_*.log`, `results/bank.log`.
-`run_large.sh` генерирует входы 2048³/3072³ (seed 3) и прогоняет naive, tiled 16, tiled 32
-с медианой 30 и сверкой; логи: `results/large_*.log`. Полный sweep:
-`SIZES="256 512 1024 2048" bash tests/run_checks.sh`.
+`run_checks.sh` генерирует все входы сам и прогоняет самопроверку задания (2 3 2), неполные
+тайлы 127×65·65×257, точные целые, нулевые размерности, sweep 256/512/1024 (naive, tiled 16,
+tiled 32) и банк-эксперимент; каждый прогон сверяется с FP64-эталоном через `tests/verify.py`.
+Логи: `results/perf_sq_*.log`, `results/bank.log`. `run_large.sh` генерирует входы 2048³/3072³
+(seed 3) и прогоняет naive, tiled 16, tiled 32 с медианой 30 и сверкой; логи:
+`results/large_*.log`. Полный sweep: `SIZES="256 512 1024 2048" bash tests/run_checks.sh`.
