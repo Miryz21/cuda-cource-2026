@@ -24,11 +24,11 @@ def main():
         for i in range(m):
             c[i] = [float(v) for v in f.readline().split()]
 
-    ref = a.astype(np.float64) @ b.astype(np.float64)
-    s = np.abs(a.astype(np.float64)[:, :, None]) * np.abs(
-        b.astype(np.float64)[None, :, :]
-    )  # [m,k,n] = |A_ik|*|B_kj|
-    s = s.sum(axis=1)  # S_ij
+    a64 = a.astype(np.float64)
+    b64 = b.astype(np.float64)
+    ref = a64 @ b64
+    # S_ij = Σ_k |A_ik|·|B_kj| свёрткой |A|@|B| — без [m,k,n]-массива (OOM на 2048³+).
+    s = np.abs(a64) @ np.abs(b64)
     u = 2.0**-24
     q = 2.0 * k
     gamma = (q * u) / (1.0 - q * u)
