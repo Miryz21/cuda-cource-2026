@@ -26,7 +26,7 @@
 // Проверка CUDA-вызова с выходом из функции заданным значением (в main — 1, в
 // bool — false).
 #define CUDA_CHECK(call) CUDA_CHECK_R((call), 1)
-#define CUDA_CHECK_R(call, retval)                                            \
+#define CUDA_CHECK_R(call, retval)                                                  \
   do {                                                                        \
     cudaError_t err_ = (call);                                                \
     if (err_ != cudaSuccess) {                                                \
