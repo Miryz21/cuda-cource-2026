@@ -27,13 +27,13 @@
 // bool — false).
 #define CUDA_CHECK(call) CUDA_CHECK_R((call), 1)
 #define CUDA_CHECK_R(call, retval)                                                  \
-  do {                                                                        \
-    cudaError_t err_ = (call);                                                \
-    if (err_ != cudaSuccess) {                                                \
+  do {                                                                              \
+    cudaError_t err_ = (call);                                                      \
+    if (err_ != cudaSuccess) {                                                      \
       std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " \
-                << __LINE__ << ")\n";                                         \
-      return retval;                                                          \
-    }                                                                         \
+                << __LINE__ << ")\n";                                               \
+      return retval;                                                                \
+    }                                                                               \
   } while (0)
 
 namespace {
