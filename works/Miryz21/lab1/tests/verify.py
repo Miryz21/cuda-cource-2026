@@ -47,7 +47,11 @@ def main() -> int:
         "relu": np.abs(a),
     }
 
-    rows = [line.split() for line in args.output.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [
+        line.split()
+        for line in args.output.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     if len(rows) != n:
         print(f"Выход: {len(rows)} строк, ожидалось {n}")
         return 1
