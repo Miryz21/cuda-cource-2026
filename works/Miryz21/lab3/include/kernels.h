@@ -19,7 +19,7 @@
 // (128,8); shared2 — (32,32), (32,64), (64,16), (64,32), (128,16).
 // На global-режиме тайловые параметры игнорируются. Возвращает false при
 // неверных параметрах или ошибке запуска.
-bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h, const uint8_t *d_in,
-                 uint8_t *d_out, cudaStream_t stream);
+bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h,
+                 const uint8_t *d_in, uint8_t *d_out, cudaStream_t stream);
 
-#endif // LAB3_KERNELS_H_
+#endif  // LAB3_KERNELS_H_

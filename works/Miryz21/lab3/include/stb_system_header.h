@@ -10,5 +10,5 @@
 #pragma GCC system_header
 #endif
 
-#include "stb_image.header"
-#include "stb_image_write.source"
+#include "../third_party/stb_image.header"
+#include "../third_party/stb_image_write.source"
