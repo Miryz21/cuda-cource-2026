@@ -57,7 +57,7 @@ check_rc() {
 check_rc 0 --help
 check_rc 2 --input data/spec3x3.png
 check_rc 2 --input data/spec3x3.png --output /tmp/x.png --mode bogus
-check_rc 1 --input data/нет.png --output /tmp/x.png
+check_rc 2 --input data/нет.png --output /tmp/x.png
 check_rc 2 --input data/spec3x3.png --output /tmp/x.png --mode shared --tile-w 17 --tile-h 17
 echo "коды возврата (0/1/2) — как в контракте"
 

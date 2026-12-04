@@ -5,7 +5,8 @@
 // применяет оператор Собеля ядром global / shared / shared2 и пишет
 // одноканальный 8-битный PNG (--output) того же размера. Время замеряется
 // раздельно: чтение+grayscale, H2D, ядро (медиана после прогрева), D2H, запись.
-// Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные аргументы.
+// Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные аргументы или
+// вход.
 
 #include <cuda_runtime.h>
 
@@ -78,7 +79,7 @@ void PrintHelp() {
          "Время печатается раздельно: чтение+grayscale, H2D, ядро, D2H, "
          "запись.\n"
          "Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные "
-         "аргументы.\n";
+         "аргументы или вход (нечитаемый файл).\n";
 }
 
 float MedianOf(std::vector<float> v) {
@@ -361,7 +362,7 @@ int RunFilter(const Options &opt) {
   int h = 0;
   std::vector<uint8_t> gray;
   if (!LoadGray(opt.input, w, h, gray)) {
-    return 1;
+    return 2;  // нечитаемый вход — неверные входные данные
   }
   const auto t_read1 = std::chrono::steady_clock::now();
   const float read_ms =
