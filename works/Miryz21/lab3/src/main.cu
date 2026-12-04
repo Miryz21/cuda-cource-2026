@@ -23,328 +23,349 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image.h"
-#include "stb_image_write.h"
+#include "stb_system_header.h"
 
 // Проверка CUDA-вызова с выходом из функции заданным значением (в RunFilter —
 // 1).
 #define CUDA_CHECK(call) CUDA_CHECK_R((call), 1)
-#define CUDA_CHECK_R(call, retval)                                            \
-  do {                                                                        \
-    cudaError_t err_ = (call);                                                \
-    if (err_ != cudaSuccess) {                                                \
-      std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " \
-                << __LINE__ << ")\n";                                         \
-      return retval;                                                          \
-    }                                                                         \
-  } while (0)
+#define CUDA_CHECK_R(call, retval)                                                                 \
+    do {                                                                                           \
+        cudaError_t err_ = (call);                                                                 \
+        if (err_ != cudaSuccess) {                                                                 \
+            std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " << __LINE__    \
+                      << ")\n";                                                                    \
+            return retval;                                                                         \
+        }                                                                                          \
+    } while (0)
 
 namespace {
 
 struct Options {
-  std::string input;
-  std::string output;
-  std::string mode = "global";
-  int tile_w = -1;
-  int tile_h = -1;
-  int repeat = 10;
-  int warmup = 1;
+    std::string input;
+    std::string output;
+    std::string mode = "global";
+    int tile_w = -1;
+    int tile_h = -1;
+    int repeat = 10;
+    int warmup = 1;
 };
 
 void PrintHelp() {
-  std::cout
-      << "Lab 3: оператор Собеля на GPU (global / shared / shared2).\n"
-         "Использование: ./submission --input <файл.png> --output <файл.png> "
-         "[--mode global|shared|shared2] [--tile-w N] [--tile-h N] "
-         "[--repeat n] [--warmup n]\n"
-         "Вход: 8-битный PNG без прозрачности (RGB или готовый grayscale). "
-         "Выход: одноканальный 8-битный PNG того же размера.\n"
-         "Grayscale: Y = (299R + 587G + 114B + 500) / 1000 (целочисленное "
-         "деление).\n"
-         "Режимы: global — окно 3×3 читается из global memory (по умолчанию); "
-         "shared — тайл с halo ширины 1 в shared memory; shared2 — тайл с halo "
-         "ширины 2, один поток считает 2×2 выхода. Конфигурации тайла: shared "
-         "— 16x16, 16x32, 32x8, 32x16, 32x32, 32x64, 64x8, 64x16, 64x32, "
-         "128x8, 128x16 (блок не более 1024 потоков); shared2 — 32x32, 32x64, "
-         "64x16, 64x32, 128x16. По умолчанию: shared 32x8, shared2 64x16, в "
-         "global тайловые параметры игнорируются.\n"
-         "На внешней рамке выход равен нулю; при ширине или высоте меньше трёх "
-         "нулевым будет всё изображение.\n"
-         "--repeat — число замеров ядра после прогрева (по умолчанию 10); "
-         "--warmup — число прогревочных запусков (по умолчанию 1).\n"
-         "Время печатается раздельно: чтение+grayscale, H2D, ядро, D2H, "
-         "запись.\n"
-         "Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные "
-         "аргументы.\n";
+    std::cout << "Lab 3: оператор Собеля на GPU (global / shared / shared2).\n"
+                 "Использование: ./submission --input <файл.png> --output <файл.png> "
+                 "[--mode global|shared|shared2] [--tile-w N] [--tile-h N] "
+                 "[--repeat n] [--warmup n]\n"
+                 "Вход: 8-битный PNG без прозрачности (RGB или готовый grayscale). "
+                 "Выход: одноканальный 8-битный PNG того же размера.\n"
+                 "Grayscale: Y = (299R + 587G + 114B + 500) / 1000 (целочисленное "
+                 "деление).\n"
+                 "Режимы: global — окно 3×3 читается из global memory (по умолчанию); "
+                 "shared — тайл с halo ширины 1 в shared memory; shared2 — тайл с halo "
+                 "ширины 2, один поток считает 2×2 выхода. Конфигурации тайла: shared "
+                 "— 16x16, 16x32, 32x8, 32x16, 32x32, 32x64, 64x8, 64x16, 64x32, "
+                 "128x8, 128x16 (блок не более 1024 потоков); shared2 — 32x32, 32x64, "
+                 "64x16, 64x32, 128x16. По умолчанию: shared 32x8, shared2 64x16, в "
+                 "global тайловые параметры игнорируются.\n"
+                 "На внешней рамке выход равен нулю; при ширине или высоте меньше трёх "
+                 "нулевым будет всё изображение.\n"
+                 "--repeat — число замеров ядра после прогрева (по умолчанию 10); "
+                 "--warmup — число прогревочных запусков (по умолчанию 1).\n"
+                 "Время печатается раздельно: чтение+grayscale, H2D, ядро, D2H, "
+                 "запись.\n"
+                 "Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные "
+                 "аргументы.\n";
 }
 
 float MedianOf(std::vector<float> v) {
-  std::sort(v.begin(), v.end());
-  const size_t mid = v.size() / 2;
-  return v.empty() ? 0.0f
-                   : (v.size() % 2 ? v[mid] : (v[mid - 1] + v[mid]) * 0.5f);
+    std::sort(v.begin(), v.end());
+    const size_t mid = v.size() / 2;
+    return v.empty() ? 0.0f : (v.size() % 2 ? v[mid] : (v[mid - 1] + v[mid]) * 0.5f);
 }
 
-bool ParseInt(const char* s, int& v) {
-  char* end = nullptr;
-  const long r = std::strtol(s, &end, 10);
-  if (end == s || *end != '\0' || r < 0 || r > INT32_MAX) {
-    return false;
-  }
-  v = static_cast<int>(r);
-  return true;
+bool ParseInt(const char *s, int &v) {
+    char *end = nullptr;
+    const long r = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || r < 0 || r > INT32_MAX) {
+        return false;
+    }
+    v = static_cast<int>(r);
+    return true;
 }
 
 // Читает PNG, приводит к RGB и переводит в grayscale целочисленной формулой.
-bool LoadGray(const std::string& path, int& w, int& h,
-              std::vector<uint8_t>& gray) {
-  int iw = 0;
-  int ih = 0;
-  int ch = 0;
-  unsigned char* rgb = stbi_load(path.c_str(), &iw, &ih, &ch, 3);
-  if (rgb == nullptr) {
-    std::cerr << "Не удалось прочитать PNG: " << path
-              << " (ожидался 8-битный PNG без прозрачности)\n";
-    return false;
-  }
-  w = iw;
-  h = ih;
-  gray.resize(static_cast<size_t>(w) * h);
-  for (size_t i = 0; i < gray.size(); ++i) {
-    const int r = rgb[3 * i];
-    const int g = rgb[3 * i + 1];
-    const int b = rgb[3 * i + 2];
-    gray[i] = static_cast<uint8_t>((299 * r + 587 * g + 114 * b + 500) / 1000);
-  }
-  stbi_image_free(rgb);
-  return true;
-}
-
-bool WriteGray(const std::string& path, int w, int h,
-               const std::vector<uint8_t>& out) {
-  if (stbi_write_png(path.c_str(), w, h, 1, out.data(), w) == 0) {
-    std::cerr << "Не удалось записать PNG: " << path << "\n";
-    return false;
-  }
-  return true;
-}
-
-// Разбор аргументов и подстановка значений по умолчанию.
-// Код возврата: 0 — ок, 2 — неверные аргументы, 3 — запрошен --help.
-int ParseArgs(int argc, char** argv, Options& opt) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string flag = argv[i];
-    auto need_value = [&](void) -> bool {
-      if (i + 1 >= argc) {
-        std::cerr << flag << ": отсутствует значение\n";
+bool LoadGray(const std::string &path, int &w, int &h, std::vector<uint8_t> &gray) {
+    int iw = 0;
+    int ih = 0;
+    int ch = 0;
+    unsigned char *rgb = stbi_load(path.c_str(), &iw, &ih, &ch, 3);
+    if (rgb == nullptr) {
+        std::cerr << "Не удалось прочитать PNG: " << path
+                  << " (ожидался 8-битный PNG без прозрачности)\n";
         return false;
-      }
-      return true;
-    };
+    }
+    w = iw;
+    h = ih;
+    gray.resize(static_cast<size_t>(w) * h);
+    for (size_t i = 0; i < gray.size(); ++i) {
+        const int r = rgb[3 * i];
+        const int g = rgb[3 * i + 1];
+        const int b = rgb[3 * i + 2];
+        gray[i] = static_cast<uint8_t>((299 * r + 587 * g + 114 * b + 500) / 1000);
+    }
+    stbi_image_free(rgb);
+    return true;
+}
+
+bool WriteGray(const std::string &path, int w, int h, const std::vector<uint8_t> &out) {
+    if (stbi_write_png(path.c_str(), w, h, 1, out.data(), w) == 0) {
+        std::cerr << "Не удалось записать PNG: " << path << "\n";
+        return false;
+    }
+    return true;
+}
+
+// Разбор одного флага; i — позиция флага, сдвигается на значение.
+// Код возврата: 0 — продолжать, 2 — ошибка, 3 — запрошен --help.
+int ParseOneArg(int &i, int argc, char **argv, Options &opt) {
+    const std::string flag = argv[i];
     if (flag == "--help") {
-      return 3;
+        return 3;
     }
-    if (flag == "--input" || flag == "--output" || flag == "--mode") {
-      if (!need_value()) {
+    const bool need_value =
+        (flag == "--input" || flag == "--output" || flag == "--mode" || flag == "--tile-w" ||
+         flag == "--tile-h" || flag == "--repeat" || flag == "--warmup");
+    if (!need_value) {
+        std::cerr << "Неизвестный аргумент: " << flag << "\n";
         return 2;
-      }
-      const std::string value = argv[++i];
-      if (flag == "--input") {
+    }
+    if (i + 1 >= argc) {
+        std::cerr << flag << ": отсутствует значение\n";
+        return 2;
+    }
+    const std::string value = argv[++i];
+    if (flag == "--input") {
         opt.input = value;
-      } else if (flag == "--output") {
+        return 0;
+    }
+    if (flag == "--output") {
         opt.output = value;
-      } else {
+        return 0;
+    }
+    if (flag == "--mode") {
         opt.mode = value;
-      }
-      continue;
+        return 0;
     }
-    int* int_target = nullptr;
-    if (flag == "--tile-w") {
-      int_target = &opt.tile_w;
-    } else if (flag == "--tile-h") {
-      int_target = &opt.tile_h;
-    } else if (flag == "--repeat") {
-      int_target = &opt.repeat;
-    } else if (flag == "--warmup") {
-      int_target = &opt.warmup;
-    }
-    if (int_target != nullptr) {
-      if (!need_value()) {
-        return 2;
-      }
-      if (!ParseInt(argv[++i], *int_target)) {
+    int *target =
+        flag == "--tile-w"
+            ? &opt.tile_w
+            : (flag == "--tile-h" ? &opt.tile_h : (flag == "--repeat" ? &opt.repeat : &opt.warmup));
+    if (!ParseInt(value.c_str(), *target)) {
         std::cerr << flag << ": ожидалось целое число\n";
         return 2;
-      }
-      continue;
     }
-    std::cerr << "Неизвестный аргумент: " << flag << "\n";
-    return 2;
-  }
-  if (opt.input.empty() || opt.output.empty()) {
-    std::cerr << "Обязательны --input и --output (--help покажет справку)\n";
-    return 2;
-  }
-  if (opt.mode != "global" && opt.mode != "shared" && opt.mode != "shared2") {
-    std::cerr << "--mode: ожидалось global, shared или shared2\n";
-    return 2;
-  }
-  if (opt.repeat < 1 || opt.warmup < 1) {
-    std::cerr << "--repeat/--warmup: ожидалось положительное число\n";
-    return 2;
-  }
-  if (opt.mode == "shared" && opt.tile_w < 0) {
-    opt.tile_w = 32;
-    opt.tile_h = 8;
-  }
-  if (opt.mode == "shared2" && opt.tile_w < 0) {
-    opt.tile_w = 64;
-    opt.tile_h = 16;
-  }
-  if (opt.mode != "global" && (opt.tile_w < 1 || opt.tile_h < 1)) {
-    std::cerr << "Для shared-режимов --tile-w и --tile-h должны быть "
-                 "положительными\n";
-    return 2;
-  }
-  if (opt.mode == "global") {
-    opt.tile_w = 32;
-    opt.tile_h = 8;
-  }
-  return 0;
+    return 0;
 }
 
-// H2D, прогрев, замер ядра и D2H. тай в таймеры событий CUDA.
-// Код возврата: 0 — ок, 1 — ошибка CUDA, 2 — LaunchSobel отверг режим/тайл.
-int TransferAndRun(const Options& opt, int w, int h,
-                   const std::vector<uint8_t>& gray, std::vector<uint8_t>& out,
-                   float& h2d_ms, float& d2h_ms,
-                   std::vector<float>& kernel_ms) {
-  const size_t n = static_cast<size_t>(w) * h;
-  uint8_t* d_in = nullptr;
-  uint8_t* d_out = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_in, n));
-  CUDA_CHECK(cudaMalloc(&d_out, n));
-
-  cudaEvent_t ev0;
-  cudaEvent_t ev1;
-  CUDA_CHECK(cudaEventCreate(&ev0));
-  CUDA_CHECK(cudaEventCreate(&ev1));
-
-  CUDA_CHECK(cudaEventRecord(ev0));
-  CUDA_CHECK(cudaMemcpyAsync(d_in, gray.data(), n, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaEventRecord(ev1));
-  CUDA_CHECK(cudaEventSynchronize(ev1));
-  CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
-
-  const auto launch = [&](void) -> bool {
-    return LaunchSobel(opt.mode.c_str(), opt.tile_w, opt.tile_h, w, h, d_in,
-                       d_out, nullptr);
-  };
-  for (int i = 0; i < opt.warmup; ++i) {
-    if (!launch()) {
-      std::cerr << "LaunchSobel: неверный режим/конфигурация тайла или ошибка "
-                   "запуска\n";
-      return 2;
+// Валидация разобранных опций и подстановка значений по умолчанию.
+int FinalizeOptions(Options &opt) {
+    if (opt.input.empty() || opt.output.empty()) {
+        std::cerr << "Обязательны --input и --output (--help покажет справку)\n";
+        return 2;
     }
-  }
-  CUDA_CHECK(cudaDeviceSynchronize());
+    if (opt.mode != "global" && opt.mode != "shared" && opt.mode != "shared2") {
+        std::cerr << "--mode: ожидалось global, shared или shared2\n";
+        return 2;
+    }
+    if (opt.repeat < 1 || opt.warmup < 1) {
+        std::cerr << "--repeat/--warmup: ожидалось положительное число\n";
+        return 2;
+    }
+    if (opt.mode == "shared" && opt.tile_w < 0) {
+        opt.tile_w = 32;
+        opt.tile_h = 8;
+    }
+    if (opt.mode == "shared2" && opt.tile_w < 0) {
+        opt.tile_w = 64;
+        opt.tile_h = 16;
+    }
+    if (opt.mode != "global" && (opt.tile_w < 1 || opt.tile_h < 1)) {
+        std::cerr << "Для shared-режимов --tile-w и --tile-h должны быть "
+                     "положительными\n";
+        return 2;
+    }
+    if (opt.mode == "global") {
+        opt.tile_w = 32;
+        opt.tile_h = 8;
+    }
+    return 0;
+}
 
-  kernel_ms.reserve(static_cast<size_t>(opt.repeat));
-  for (int r = 0; r < opt.repeat; ++r) {
+// Разбор аргументов. Код возврата: 0 — ок, 2 — неверные аргументы,
+// 3 — запрошен --help.
+int ParseArgs(int argc, char **argv, Options &opt) {
+    for (int i = 1; i < argc; ++i) {
+        const int rc = ParseOneArg(i, argc, argv, opt);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return FinalizeOptions(opt);
+}
+
+// H2D-копия с замером через события CUDA. Код возврата: 0 — ок, 1 — CUDA.
+int UploadGray(const uint8_t *gray, size_t n, uint8_t *d_in, float &h2d_ms) {
+    cudaEvent_t ev0;
+    cudaEvent_t ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
     CUDA_CHECK(cudaEventRecord(ev0));
-    if (!launch()) {
-      std::cerr << "LaunchSobel: ошибка запуска ядра\n";
-      return 1;
-    }
+    CUDA_CHECK(cudaMemcpyAsync(d_in, gray, n, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaEventRecord(ev1));
     CUDA_CHECK(cudaEventSynchronize(ev1));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-    kernel_ms.push_back(ms);
-  }
+    CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    return 0;
+}
 
-  out.resize(n);
-  CUDA_CHECK(cudaEventRecord(ev0));
-  CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out, n, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaEventRecord(ev1));
-  CUDA_CHECK(cudaEventSynchronize(ev1));
-  CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev0, ev1));
+// Прогрев и repeat-замеры ядра; в kernel_ms — времена всех замеров.
+// Код возврата: 0 — ок, 1 — CUDA, 2 — LaunchSobel отверг режим/тайл.
+int RunKernelTimings(const Options &opt, int w, int h, uint8_t *d_in, uint8_t *d_out,
+                     std::vector<float> &kernel_ms) {
+    const auto launch = [&](void) -> bool {
+        return LaunchSobel(opt.mode.c_str(), opt.tile_w, opt.tile_h, w, h, d_in, d_out, nullptr);
+    };
+    for (int i = 0; i < opt.warmup; ++i) {
+        if (!launch()) {
+            std::cerr << "LaunchSobel: неверный режим/конфигурация тайла или ошибка "
+                         "запуска\n";
+            return 2;
+        }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-  CUDA_CHECK(cudaEventDestroy(ev0));
-  CUDA_CHECK(cudaEventDestroy(ev1));
-  CUDA_CHECK(cudaFree(d_in));
-  CUDA_CHECK(cudaFree(d_out));
-  return 0;
+    cudaEvent_t ev0;
+    cudaEvent_t ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    kernel_ms.reserve(static_cast<size_t>(opt.repeat));
+    for (int r = 0; r < opt.repeat; ++r) {
+        CUDA_CHECK(cudaEventRecord(ev0));
+        if (!launch()) {
+            std::cerr << "LaunchSobel: ошибка запуска ядра\n";
+            return 1;
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        kernel_ms.push_back(ms);
+    }
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    return 0;
+}
+
+// D2H-копия с замером через события CUDA. Код возврата: 0 — ок, 1 — CUDA.
+int DownloadGray(const uint8_t *d_out, size_t n, uint8_t *out, float &d2h_ms) {
+    cudaEvent_t ev0;
+    cudaEvent_t ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0));
+    CUDA_CHECK(cudaMemcpyAsync(out, d_out, n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev0, ev1));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    return 0;
+}
+
+// H2D, прогрев, замер ядра и D2H; таймеры — события CUDA.
+// Код возврата: 0 — ок, 1 — ошибка CUDA, 2 — LaunchSobel отверг режим/тайл.
+int TransferAndRun(const Options &opt, int w, int h, const std::vector<uint8_t> &gray,
+                   std::vector<uint8_t> &out, float &h2d_ms, float &d2h_ms,
+                   std::vector<float> &kernel_ms) {
+    const size_t n = static_cast<size_t>(w) * h;
+    uint8_t *d_in = nullptr;
+    uint8_t *d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_in, n));
+    CUDA_CHECK(cudaMalloc(&d_out, n));
+
+    const int rc = UploadGray(gray.data(), n, d_in, h2d_ms);
+    if (rc != 0) {
+        return rc;
+    }
+    out.resize(n);
+    const int rc_kernel = RunKernelTimings(opt, w, h, d_in, d_out, kernel_ms);
+    const int rc_d2h = DownloadGray(d_out, n, out.data(), d2h_ms);
+    CUDA_CHECK(cudaFree(d_in));
+    CUDA_CHECK(cudaFree(d_out));
+    if (rc_kernel != 0) {
+        return rc_kernel;
+    }
+    return rc_d2h;
 }
 
 // Полный цикл: чтение+grayscale, GPU-часть, запись PNG, печать замеров.
 // Код возврата совпадает с контрактом: 0/1/2.
-int RunFilter(const Options& opt) {
-  const auto t_read0 = std::chrono::steady_clock::now();
-  int w = 0;
-  int h = 0;
-  std::vector<uint8_t> gray;
-  if (!LoadGray(opt.input, w, h, gray)) {
-    return 1;
-  }
-  const auto t_read1 = std::chrono::steady_clock::now();
-  const float read_ms =
-      std::chrono::duration<float, std::milli>(t_read1 - t_read0).count();
+int RunFilter(const Options &opt) {
+    const auto t_read0 = std::chrono::steady_clock::now();
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> gray;
+    if (!LoadGray(opt.input, w, h, gray)) {
+        return 1;
+    }
+    const auto t_read1 = std::chrono::steady_clock::now();
+    const float read_ms = std::chrono::duration<float, std::milli>(t_read1 - t_read0).count();
 
-  float h2d_ms = 0.0f;
-  float d2h_ms = 0.0f;
-  std::vector<float> kernel_ms;
-  std::vector<uint8_t> out;
-  const int rc =
-      TransferAndRun(opt, w, h, gray, out, h2d_ms, d2h_ms, kernel_ms);
-  if (rc != 0) {
-    return rc;
-  }
+    float h2d_ms = 0.0f;
+    float d2h_ms = 0.0f;
+    std::vector<float> kernel_ms;
+    std::vector<uint8_t> out;
+    const int rc = TransferAndRun(opt, w, h, gray, out, h2d_ms, d2h_ms, kernel_ms);
+    if (rc != 0) {
+        return rc;
+    }
 
-  const auto t_write0 = std::chrono::steady_clock::now();
-  if (!WriteGray(opt.output, w, h, out)) {
-    return 1;
-  }
-  const auto t_write1 = std::chrono::steady_clock::now();
-  const float write_ms =
-      std::chrono::duration<float, std::milli>(t_write1 - t_write0).count();
+    const auto t_write0 = std::chrono::steady_clock::now();
+    if (!WriteGray(opt.output, w, h, out)) {
+        return 1;
+    }
+    const auto t_write1 = std::chrono::steady_clock::now();
+    const float write_ms = std::chrono::duration<float, std::milli>(t_write1 - t_write0).count();
 
-  const int block_x =
-      opt.mode == "global"
-          ? 32
-          : (opt.mode == "shared2" ? opt.tile_w / 2 : opt.tile_w);
-  const int block_y =
-      opt.mode == "global"
-          ? 8
-          : (opt.mode == "shared2" ? opt.tile_h / 2 : opt.tile_h);
-  const int grid_x = (w + opt.tile_w - 1) / opt.tile_w;
-  const int grid_y = (h + opt.tile_h - 1) / opt.tile_h;
+    const int div = opt.mode == "shared2" ? 2 : 1;
+    const int block_x = opt.mode == "global" ? 32 : opt.tile_w / div;
+    const int block_y = opt.mode == "global" ? 8 : opt.tile_h / div;
+    const int grid_x = (w + opt.tile_w - 1) / opt.tile_w;
+    const int grid_y = (h + opt.tile_h - 1) / opt.tile_h;
 
-  std::cout << "w=" << w << " h=" << h << " mode=" << opt.mode
-            << " tile=" << opt.tile_w << "x" << opt.tile_h
-            << " block=" << block_x << "x" << block_y << " grid=" << grid_x
-            << "x" << grid_y << "\n";
-  std::cout << std::fixed << std::setprecision(3);
-  std::cout << "read+grayscale: " << read_ms << " ms\n";
-  std::cout << "h2d: " << h2d_ms << " ms\n";
-  std::cout << "kernel: " << MedianOf(kernel_ms) << " ms (медиана из "
-            << opt.repeat << ")\n";
-  std::cout << "d2h: " << d2h_ms << " ms\n";
-  std::cout << "write: " << write_ms << " ms\n";
-  return 0;
+    std::cout << "w=" << w << " h=" << h << " mode=" << opt.mode << " tile=" << opt.tile_w << "x"
+              << opt.tile_h << " block=" << block_x << "x" << block_y << " grid=" << grid_x << "x"
+              << grid_y << "\n";
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "read+grayscale: " << read_ms << " ms\n";
+    std::cout << "h2d: " << h2d_ms << " ms\n";
+    std::cout << "kernel: " << MedianOf(kernel_ms) << " ms (медиана из " << opt.repeat << ")\n";
+    std::cout << "d2h: " << d2h_ms << " ms\n";
+    std::cout << "write: " << write_ms << " ms\n";
+    return 0;
 }
 
-}  // namespace
+} // namespace
 
-int main(int argc, char** argv) {
-  Options opt;
-  const int parsed = ParseArgs(argc, argv, opt);
-  if (parsed == 3) {
-    PrintHelp();
-    return 0;
-  }
-  if (parsed != 0) {
-    return parsed;
-  }
-  return RunFilter(opt);
+int main(int argc, char **argv) {
+    Options opt;
+    const int parsed = ParseArgs(argc, argv, opt);
+    if (parsed == 3) {
+        PrintHelp();
+        return 0;
+    }
+    if (parsed != 0) {
+        return parsed;
+    }
+    return RunFilter(opt);
 }
