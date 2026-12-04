@@ -26,17 +26,21 @@
 #include "stb_system_header.h"
 
 // Проверка CUDA-вызова с выходом из функции заданным значением (в RunFilter —
-// 1).
+// 1). Один if без do-while: каждое место проверки стоит анализатору один
+// оператор и не увеличивает когнитивную сложность функции.
 #define CUDA_CHECK(call) CUDA_CHECK_R((call), 1)
-#define CUDA_CHECK_R(call, retval)                                                  \
-  do {                                                                              \
-    cudaError_t err_ = (call);                                                      \
-    if (err_ != cudaSuccess) {                                                      \
-      std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " \
-                << __LINE__ << ")\n";                                               \
-      return retval;                                                                \
-    }                                                                               \
-  } while (0)
+#define CUDA_CHECK_R(call, retval)                                                \
+  if (const cudaError_t err_ = (call); err_ != cudaSuccess) {                     \
+    std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " \
+              << __LINE__ << ")\n";                                               \
+    return retval;                                                                \
+  }
+#define CUDA_CHECK_VOID(call)                                                     \
+  if (const cudaError_t err_ = (call); err_ != cudaSuccess) {                     \
+    std::cerr << "CUDA ошибка: " << cudaGetErrorString(err_) << " (строка " \
+              << __LINE__ << ")\n";                                               \
+    return;                                                                       \
+  }
 
 namespace {
 
@@ -218,19 +222,90 @@ int ParseArgs(int argc, char **argv, Options &opt) {
   return FinalizeOptions(opt);
 }
 
+// Пара событий CUDA: создание и удаление — в конструкторе/деструкторе, чтобы
+// проверки не умножались в функциях-пользователях.
+class EventTimer {
+ public:
+  EventTimer() {
+    CUDA_CHECK_VOID(cudaEventCreate(&ev0));
+    CUDA_CHECK_VOID(cudaEventCreate(&ev1));
+  }
+  ~EventTimer() {
+    CUDA_CHECK_VOID(cudaEventDestroy(ev1));
+    CUDA_CHECK_VOID(cudaEventDestroy(ev0));
+  }
+  EventTimer(const EventTimer &) = delete;
+  EventTimer &operator=(const EventTimer &) = delete;
+
+  void Start() { CUDA_CHECK_VOID(cudaEventRecord(ev0)); }
+
+  // Ставит конечное событие, ждёт его и возвращает время между событиями, мс.
+  float Stop() {
+    CUDA_CHECK_R(cudaEventRecord(ev1), 0.0f);
+    CUDA_CHECK_R(cudaEventSynchronize(ev1), 0.0f);
+    float ms = 0.0f;
+    CUDA_CHECK_R(cudaEventElapsedTime(&ms, ev0, ev1), 0.0f);
+    return ms;
+  }
+
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+};
+
+// Device-буфер: cudaMalloc в конструкторе, cudaFree в деструкторе.
+class DeviceBuffer {
+ public:
+  explicit DeviceBuffer(size_t n) { CUDA_CHECK_VOID(cudaMalloc(&ptr_, n)); }
+  ~DeviceBuffer() { CUDA_CHECK_VOID(cudaFree(ptr_)); }
+  DeviceBuffer(const DeviceBuffer &) = delete;
+  DeviceBuffer &operator=(const DeviceBuffer &) = delete;
+
+  uint8_t *Get() const { return ptr_; }
+
+ private:
+  uint8_t *ptr_ = nullptr;
+};
+
 // H2D-копия с замером через события CUDA. Код возврата: 0 — ок, 1 — CUDA.
 int UploadGray(const uint8_t *gray, size_t n, uint8_t *d_in, float &h2d_ms) {
-  cudaEvent_t ev0;
-  cudaEvent_t ev1;
-  CUDA_CHECK(cudaEventCreate(&ev0));
-  CUDA_CHECK(cudaEventCreate(&ev1));
-  CUDA_CHECK(cudaEventRecord(ev0));
+  EventTimer timer;
+  timer.Start();
   CUDA_CHECK(cudaMemcpyAsync(d_in, gray, n, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaEventRecord(ev1));
-  CUDA_CHECK(cudaEventSynchronize(ev1));
-  CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
-  CUDA_CHECK(cudaEventDestroy(ev0));
-  CUDA_CHECK(cudaEventDestroy(ev1));
+  h2d_ms = timer.Stop();
+  return 0;
+}
+
+// Прогрев: прогревочные запуски ядра и синхронизация. Код возврата: 0 — ок,
+// 1 — CUDA, 2 — LaunchSobel отверг режим/тайл.
+int RunWarmup(const Options &opt, int w, int h, uint8_t *d_in, uint8_t *d_out) {
+  for (int i = 0; i < opt.warmup; ++i) {
+    if (!LaunchSobel(opt.mode.c_str(), opt.tile_w, opt.tile_h, w, h, d_in,
+                     d_out, nullptr)) {
+      std::cerr << "LaunchSobel: неверный режим/конфигурация тайла или ошибка "
+                   "запуска\n";
+      return 2;
+    }
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
+  return 0;
+}
+
+// Замеры ядра: повторные запуски, время каждого — через EventTimer; в
+// kernel_ms — времена всех замеров. Код возврата: 0 — ок, 1 — CUDA или ошибка
+// запуска ядра.
+int RunRepeated(const Options &opt, int w, int h, uint8_t *d_in, uint8_t *d_out,
+                std::vector<float> &kernel_ms) {
+  kernel_ms.reserve(static_cast<size_t>(opt.repeat));
+  for (int r = 0; r < opt.repeat; ++r) {
+    EventTimer timer;
+    timer.Start();
+    if (!LaunchSobel(opt.mode.c_str(), opt.tile_w, opt.tile_h, w, h, d_in,
+                     d_out, nullptr)) {
+      std::cerr << "LaunchSobel: ошибка запуска ядра\n";
+      return 1;
+    }
+    kernel_ms.push_back(timer.Stop());
+  }
   return 0;
 }
 
@@ -238,54 +313,19 @@ int UploadGray(const uint8_t *gray, size_t n, uint8_t *d_in, float &h2d_ms) {
 // Код возврата: 0 — ок, 1 — CUDA, 2 — LaunchSobel отверг режим/тайл.
 int RunKernelTimings(const Options &opt, int w, int h, uint8_t *d_in,
                      uint8_t *d_out, std::vector<float> &kernel_ms) {
-  const auto launch = [&](void) -> bool {
-    return LaunchSobel(opt.mode.c_str(), opt.tile_w, opt.tile_h, w, h, d_in,
-                       d_out, nullptr);
-  };
-  for (int i = 0; i < opt.warmup; ++i) {
-    if (!launch()) {
-      std::cerr << "LaunchSobel: неверный режим/конфигурация тайла или ошибка "
-                   "запуска\n";
-      return 2;
-    }
+  const int rc_warmup = RunWarmup(opt, w, h, d_in, d_out);
+  if (rc_warmup != 0) {
+    return rc_warmup;
   }
-  CUDA_CHECK(cudaDeviceSynchronize());
-
-  cudaEvent_t ev0;
-  cudaEvent_t ev1;
-  CUDA_CHECK(cudaEventCreate(&ev0));
-  CUDA_CHECK(cudaEventCreate(&ev1));
-  kernel_ms.reserve(static_cast<size_t>(opt.repeat));
-  for (int r = 0; r < opt.repeat; ++r) {
-    CUDA_CHECK(cudaEventRecord(ev0));
-    if (!launch()) {
-      std::cerr << "LaunchSobel: ошибка запуска ядра\n";
-      return 1;
-    }
-    CUDA_CHECK(cudaEventRecord(ev1));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-    kernel_ms.push_back(ms);
-  }
-  CUDA_CHECK(cudaEventDestroy(ev0));
-  CUDA_CHECK(cudaEventDestroy(ev1));
-  return 0;
+  return RunRepeated(opt, w, h, d_in, d_out, kernel_ms);
 }
 
 // D2H-копия с замером через события CUDA. Код возврата: 0 — ок, 1 — CUDA.
 int DownloadGray(const uint8_t *d_out, size_t n, uint8_t *out, float &d2h_ms) {
-  cudaEvent_t ev0;
-  cudaEvent_t ev1;
-  CUDA_CHECK(cudaEventCreate(&ev0));
-  CUDA_CHECK(cudaEventCreate(&ev1));
-  CUDA_CHECK(cudaEventRecord(ev0));
+  EventTimer timer;
+  timer.Start();
   CUDA_CHECK(cudaMemcpyAsync(out, d_out, n, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaEventRecord(ev1));
-  CUDA_CHECK(cudaEventSynchronize(ev1));
-  CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev0, ev1));
-  CUDA_CHECK(cudaEventDestroy(ev0));
-  CUDA_CHECK(cudaEventDestroy(ev1));
+  d2h_ms = timer.Stop();
   return 0;
 }
 
@@ -296,20 +336,17 @@ int TransferAndRun(const Options &opt, int w, int h,
                    float &h2d_ms, float &d2h_ms,
                    std::vector<float> &kernel_ms) {
   const size_t n = static_cast<size_t>(w) * h;
-  uint8_t *d_in = nullptr;
-  uint8_t *d_out = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_in, n));
-  CUDA_CHECK(cudaMalloc(&d_out, n));
+  DeviceBuffer in(n);
+  DeviceBuffer out_buf(n);
 
-  const int rc = UploadGray(gray.data(), n, d_in, h2d_ms);
+  const int rc = UploadGray(gray.data(), n, in.Get(), h2d_ms);
   if (rc != 0) {
     return rc;
   }
   out.resize(n);
-  const int rc_kernel = RunKernelTimings(opt, w, h, d_in, d_out, kernel_ms);
-  const int rc_d2h = DownloadGray(d_out, n, out.data(), d2h_ms);
-  CUDA_CHECK(cudaFree(d_in));
-  CUDA_CHECK(cudaFree(d_out));
+  const int rc_kernel =
+      RunKernelTimings(opt, w, h, in.Get(), out_buf.Get(), kernel_ms);
+  const int rc_d2h = DownloadGray(out_buf.Get(), n, out.data(), d2h_ms);
   if (rc_kernel != 0) {
     return rc_kernel;
   }
