@@ -558,6 +558,19 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
   }
 }
 
+// Четыре колонки строки окна из тайла: левая (cl), пара (c, c+1 — одним
+// 16-битным чтением) и правая (c+2). Хелпер вынесен из PairFromTile, чтобы
+// тот оставался в порогах курса по размеру функции.
+__device__ __forceinline__ void ReadQuad(const uint8_t *tile, int tile_stride,
+                                         int r, int cl, int c, int &q0, int &q1,
+                                         int &q2, int &q3) {
+  const uint16_t p = PairAt(tile, tile_stride, r, c);
+  q0 = TileAt(tile, tile_stride, r, cl);
+  q1 = p & 0xFF;
+  q2 = p >> 8;
+  q3 = TileAt(tile, tile_stride, r, c + 2);
+}
+
 // Вычислительная фаза метода 4: вертикальный сдвиг окна 2×8 из тайла; на шаг
 // подгружается одна новая нижняя строка из 4 пикселей тайла. Раскладка тайла
 // (только метод 4): колонки 0..63 — тело (образ bx0+k), колонка 64 — правый
@@ -573,27 +586,16 @@ __device__ __forceinline__ void PairFromTile(const uint8_t *tile,
     return;
   }
   const int cl = c == 0 ? 65 : c - 1;  // левая колонка (у tx=0 — левый halo)
-  const uint16_t tp = PairAt(tile, tile_stride, tr, c);
-  const uint16_t mp = PairAt(tile, tile_stride, tr + 1, c);
-  int t0 = TileAt(tile, tile_stride, tr, cl);
-  int t1 = tp & 0xFF;
-  int t2 = tp >> 8;
-  int t3 = TileAt(tile, tile_stride, tr, c + 2);
-  int m0 = TileAt(tile, tile_stride, tr + 1, cl);
-  int m1 = mp & 0xFF;
-  int m2 = mp >> 8;
-  int m3 = TileAt(tile, tile_stride, tr + 1, c + 2);
+  int t0 = 0, t1 = 0, t2 = 0, t3 = 0, m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+  ReadQuad(tile, tile_stride, tr, cl, c, t0, t1, t2, t3);
+  ReadQuad(tile, tile_stride, tr + 1, cl, c, m0, m1, m2, m3);
   for (int i = 0; i < rows_per_thread; ++i) {
     const int y = y0 + i;
     if (y >= h) {
       return;
     }
-    const int br = tr + i + 2;
-    const uint16_t bp = PairAt(tile, tile_stride, br, c);
-    const int b0 = TileAt(tile, tile_stride, br, cl);
-    const int b1 = bp & 0xFF;
-    const int b2 = bp >> 8;
-    const int b3 = TileAt(tile, tile_stride, br, c + 2);
+    int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    ReadQuad(tile, tile_stride, tr + i + 2, cl, c, b0, b1, b2, b3);
     const int gx0 = (t2 + 2 * m2 + b2) - (t0 + 2 * m0 + b0);
     const int gx1 = (t3 + 2 * m3 + b3) - (t1 + 2 * m1 + b1);
     const int gy0 = (b0 + 2 * b1 + b2) - (t0 + 2 * t1 + t2);
