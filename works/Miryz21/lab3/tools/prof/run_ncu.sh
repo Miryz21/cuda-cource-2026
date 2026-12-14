@@ -124,8 +124,8 @@ profile() {
 }
 
 # 8 канонических режимов (дефолтные тайлы: global/shared 32x8, shared2 64x16,
-# global2 64x32, global4/shared4 32x64, global5/shared5 64x64).
-for mode in global shared global2 shared2 global4 shared4 global5 shared5; do
+# global2 64x32, global3/shared3 32x64, global4/shared4 64x64).
+for mode in global shared global2 shared2 global3 shared3 global4 shared4; do
   profile "$mode" "$mode"
 done
 

@@ -41,10 +41,10 @@ CANON_ORDER = [
     "shared",
     "global2",
     "shared2",
+    "global3",
+    "shared3",
     "global4",
     "shared4",
-    "global5",
-    "shared5",
 ]
 
 # (колонка CSV, ключ, подпись, единица показа)

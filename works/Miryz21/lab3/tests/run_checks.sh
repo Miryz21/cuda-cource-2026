@@ -42,10 +42,10 @@ run() {
 
 run global global
 run global2 global2
+run global3 global3
+run shared3 shared3
 run global4 global4
 run shared4 shared4
-run global5 global5
-run shared5 shared5
 for t in "16 16" "32 16" "32 8" "64 16" "128 8"; do
     run shared "shared.${t// /x}" --tile-w "${t% *}" --tile-h "${t#* }"
 done

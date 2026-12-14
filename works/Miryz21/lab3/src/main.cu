@@ -3,8 +3,8 @@
 // Читает 8-битный PNG (--input, RGB или grayscale), переводит в grayscale на
 // хосте по целочисленной формуле Y = (299R + 587G + 114B + 500) / 1000,
 // применяет оператор Собеля ядром одного из восьми режимов (четыре метода ×
-// naive/tiled: global / global2 / global4 / global5 / shared / shared2 /
-// shared4 / shared5) и пишет одноканальный 8-битный PNG (--output) того же
+// naive/tiled: global / global2 / global3 / global4 / shared / shared2 /
+// shared3 / shared4) и пишет одноканальный 8-битный PNG (--output) того же
 // размера. Время замеряется раздельно: чтение+grayscale, H2D, ядро (медиана
 // после прогрева), D2H, запись.
 // Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные аргументы или
@@ -62,7 +62,7 @@ void PrintHelp() {
       << "Lab 3: оператор Собеля на GPU (четыре метода × naive/tiled ядра).\n"
       << "Использование: ./submission --input <файл.png> --output <файл.png> "
          "[--mode "
-         "global|global2|global4|global5|shared|shared2|shared4|shared5] "
+         "global|global2|global3|global4|shared|shared2|shared3|shared4] "
          "[--tile-w N] [--tile-h N] "
          "[--repeat n] [--warmup n]\n"
          "Вход: 8-битный PNG без прозрачности (RGB или готовый grayscale). "
@@ -78,11 +78,11 @@ void PrintHelp() {
          "  метод 2, квадратное ядро 2×2 (4 значения на поток): global2 — "
          "union-окно 5×5 в регистрах; shared2 — тайл с halo ширины 2, один "
          "поток считает 2×2 выхода;\n"
-         "  метод 3, скользящее вертикальное окно в виде столбца: global4 / "
-         "shared4 — поток считает 8 выходов столбца, окно едет вниз (shared4 — "
+         "  метод 3, скользящее вертикальное окно в виде столбца: global3 / "
+         "shared3 — поток считает 8 выходов столбца, окно едет вниз (shared3 — "
          "из тайла 34x66);\n"
-         "  метод 4, скользящее окно ширины 2: global5 / shared5 — поток "
-         "считает 2 колонки на 8 строк (окно-полоса 3x4 едет вниз; shared5 — "
+         "  метод 4, скользящее окно ширины 2: global4 / shared4 — поток "
+         "считает 2 колонки на 8 строк (окно-полоса 3x4 едет вниз; shared4 — "
          "из "
          "тайла 66x66 с halo 1).\n"
          "Конфигурации тайла: shared — 16x16, 16x32, 32x8, 32x16, 32x32, "
@@ -201,11 +201,11 @@ int FinalizeOptions(Options &opt) {
     std::cerr << "Обязательны --input и --output (--help покажет справку)\n";
     return 2;
   }
-  if (opt.mode != "global" && opt.mode != "global2" && opt.mode != "global4" &&
-      opt.mode != "global5" && opt.mode != "shared" && opt.mode != "shared2" &&
-      opt.mode != "shared4" && opt.mode != "shared5") {
-    std::cerr << "--mode: ожидалось global, global2, global4, global5, "
-                 "shared, shared2, shared4 или shared5\n";
+  if (opt.mode != "global" && opt.mode != "global2" && opt.mode != "global3" &&
+      opt.mode != "global4" && opt.mode != "shared" && opt.mode != "shared2" &&
+      opt.mode != "shared3" && opt.mode != "shared4") {
+    std::cerr << "--mode: ожидалось global, global2, global3, global4, "
+                 "shared, shared2, shared3 или shared4\n";
     return 2;
   }
   if (opt.repeat < 1 || opt.warmup < 1) {
@@ -225,12 +225,12 @@ int FinalizeOptions(Options &opt) {
     opt.tile_w = 64;
     opt.tile_h = 32;
   }
-  if ((opt.mode == "global4" || opt.mode == "shared4") && opt.tile_w < 0) {
+  if ((opt.mode == "global3" || opt.mode == "shared3") && opt.tile_w < 0) {
     // тайлов нет; блок 32×8 закрывает 32 колонки и 8*8=64 строки
     opt.tile_w = 32;
     opt.tile_h = 64;
   }
-  if ((opt.mode == "global5" || opt.mode == "shared5") && opt.tile_w < 0) {
+  if ((opt.mode == "global4" || opt.mode == "shared4") && opt.tile_w < 0) {
     // тайлов нет; блок 32×8 закрывает 2*32=64 колонки и 8*8=64 строки
     opt.tile_w = 64;
     opt.tile_h = 64;

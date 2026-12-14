@@ -17,18 +17,18 @@
 //     shared2 — тот же тайл, что у метода 1, но halo ширины 2; один поток
 //               считает блок 2×2 выходов, переиспользуя общие пиксели.
 //   Метод 3 — скользящее вертикальное окно в виде столбца:
-//     global4 — поток считает kRowsPerThread выходов одного столбца, окно
+//     global3 — поток считает kRowsPerThread выходов одного столбца, окно
 //               (три строки по 3 пикселя) сдвигается вниз в регистрах, на шаг
 //               подгружается одна новая нижняя строка (3 коалесцированных
 //               global-чтения);
-//     shared4 — то же скользящее окно из тайла 34×66 (блок 32×8, 8 строк
+//     shared3 — то же скользящее окно из тайла 34×66 (блок 32×8, 8 строк
 //               тайла на поток) с halo 1.
 //   Метод 4 — скользящее окно ширины 2 и высотой kRowsPerThread (окно
 //             помещается в регистры/тайл):
-//     global5 — поток считает 2 колонки × kRowsPerThread строк; окно-полоса
+//     global4 — поток считает 2 колонки × kRowsPerThread строк; окно-полоса
 //               3 строки × 4 колонки (x0-1..x0+2) едет вниз: на шаг
 //               подгружается одна новая нижняя строка из 4 пикселей;
-//     shared5 — то же скользящее окно из тайла 66×66 с halo 1 (блок 32×8
+//     shared4 — то же скользящее окно из тайла 66×66 с halo 1 (блок 32×8
 //               закрывает 64×64 выходов).
 //
 // Halo грузится с clamp к краям изображения; рамочные выходы обнуляются.
@@ -336,7 +336,7 @@ constexpr int kRowsPerThread = 8;
 // 3 пикселя) сдвигается вниз в регистрах; на шаг подгружается одна новая
 // нижняя строка. Соседние ланы читают соседние байты строки — чтения
 // коалесцированы. Финал — та же SobelFromWindow, что у global.
-__global__ void SobelGlobal4(const uint8_t *__restrict__ in,
+__global__ void SobelGlobal3(const uint8_t *__restrict__ in,
                              uint8_t *__restrict__ out, int w, int h) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * kRowsPerThread;
@@ -375,7 +375,7 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
 // halo 1: блок 32×8 закрывает 32×64 выходов. Тело тайла грузится строками
 // (warp читает 32 байта одной строки), halo-столбцы — отдельным проходом.
 __global__ void __launch_bounds__(32 * 8)
-    SobelShared4(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
+    SobelShared3(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
                  int w, int h) {
   constexpr int kTileRows = 8 * kRowsPerThread + 2;  // 66
   __shared__ uint8_t tile[kTileRows][34];
@@ -428,23 +428,23 @@ __global__ void __launch_bounds__(32 * 8)
   }
 }
 
-// Запуск global4/shared4: блок 32×8 закрывает 32×(8*kRowsPerThread)=32×64
+// Запуск global3/shared3: блок 32×8 закрывает 32×(8*kRowsPerThread)=32×64
 // выходов (вертикальное скользящее окно).
-bool LaunchGlobal4(int w, int h, const uint8_t *d_in, uint8_t *d_out,
+bool LaunchGlobal3(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 31) / 32,
                   (h + 8 * kRowsPerThread - 1) / (8 * kRowsPerThread));
-  SobelGlobal4<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
+  SobelGlobal3<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
 
-bool LaunchShared4(int w, int h, const uint8_t *d_in, uint8_t *d_out,
+bool LaunchShared3(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 31) / 32,
                   (h + 8 * kRowsPerThread - 1) / (8 * kRowsPerThread));
-  SobelShared4<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
+  SobelShared3<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -460,10 +460,10 @@ bool LaunchShared4(int w, int h, const uint8_t *d_in, uint8_t *d_out,
 // в столбцовой форме: C(j)=top(j)+2*mid(j)+bot(j),
 // Gx=C(x+1)-C(x-1), Gy=(bot(x-1)+2bot(x)+bot(x+1))-(top(x-1)+2top(x)+top(x+1))
 // — побитово совпадает с SobelFromWindow (тот же sqrtf с +0.5 и clamp 255).
-// Чтений на выход: (8 + 8*4)/16 = 2.5 (global4 — 30/8 = 3.75, global2 — 25/4
+// Чтений на выход: (8 + 8*4)/16 = 2.5 (global3 — 30/8 = 3.75, global2 — 25/4
 // = 6.25). Записи: поток пишет два столбца по kRowsPerThread строк — на шаге
 // строки warp пишет 64 смежных байта.
-__global__ void SobelGlobal5(const uint8_t *__restrict__ in,
+__global__ void SobelGlobal4(const uint8_t *__restrict__ in,
                              uint8_t *__restrict__ out, int w, int h) {
   const int x0 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
   const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * kRowsPerThread;
@@ -520,7 +520,7 @@ __global__ void SobelGlobal5(const uint8_t *__restrict__ in,
 // грузится строками по два 32-байтных чанка на строку (чанк коалесцирован),
 // halo-столбцы — отдельным проходом.
 __global__ void __launch_bounds__(32 * 8)
-    SobelShared5(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
+    SobelShared4(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
                  int w, int h) {
   constexpr int kCols = 64;  // выходов колонок на блок
   constexpr int kTile = kCols + 2;  // 66 = строка тайла
@@ -594,21 +594,21 @@ __global__ void __launch_bounds__(32 * 8)
   }
 }
 
-// Запуск global5/shared5: блок 32×8 закрывает 64×64 выходов (2 колонки ×
+// Запуск global4/shared4: блок 32×8 закрывает 64×64 выходов (2 колонки ×
 // 8 строк на поток).
-bool LaunchGlobal5(int w, int h, const uint8_t *d_in, uint8_t *d_out,
+bool LaunchGlobal4(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 63) / 64, (h + 63) / 64);
-  SobelGlobal5<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
+  SobelGlobal4<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
 
-bool LaunchShared5(int w, int h, const uint8_t *d_in, uint8_t *d_out,
+bool LaunchShared4(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 63) / 64, (h + 63) / 64);
-  SobelShared5<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
+  SobelShared4<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -660,17 +660,17 @@ bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h,
   if (name == "global2") {
     return LaunchGlobal2(w, h, d_in, d_out, stream);
   }
+  if (name == "global3") {
+    return LaunchGlobal3(w, h, d_in, d_out, stream);
+  }
   if (name == "global4") {
     return LaunchGlobal4(w, h, d_in, d_out, stream);
   }
-  if (name == "global5") {
-    return LaunchGlobal5(w, h, d_in, d_out, stream);
+  if (name == "shared3") {
+    return LaunchShared3(w, h, d_in, d_out, stream);
   }
   if (name == "shared4") {
     return LaunchShared4(w, h, d_in, d_out, stream);
-  }
-  if (name == "shared5") {
-    return LaunchShared5(w, h, d_in, d_out, stream);
   }
   if (name == "shared") {
     for (const TileEntry &entry : shared_entries) {

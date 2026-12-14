@@ -6,8 +6,8 @@ domain): astronaut 512², moon 1024², chelsea 2048², coffee 4096²
 (astronaut — RGB, остальные — grayscale; LANCZOS-апскейл до нужного
 размера). Без scikit-image — фолбэк на синтетику (шум + градиенты +
 детали). Запускает submission во всех восьми режимах (четыре метода ×
-naive/tiled: global / global2 / global4 / global5 / shared / shared2 /
-shared4 / shared5) с разными тайлами и собирает медиану времени ядра в
+naive/tiled: global / global2 / global3 / global4 / shared / shared2 /
+shared3 / shared4) с разными тайлами и собирает медиану времени ядра в
 results/timing.csv.
 """
 
@@ -88,10 +88,10 @@ def main() -> int:
         cfgs: list[tuple[str, tuple[int, int] | None]] = [
             ("global", None),
             ("global2", None),
+            ("global3", None),
+            ("shared3", None),
             ("global4", None),
             ("shared4", None),
-            ("global5", None),
-            ("shared5", None),
         ]
         cfgs += [("shared", t) for t in tiles_shared]
         cfgs += [("shared2", t) for t in tiles_shared2]

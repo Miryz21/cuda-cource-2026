@@ -36,7 +36,7 @@ fi
 
 [[ -x build/submission ]] || { echo "нет build/submission — собери сначала"; exit 1; }
 
-for mode in global global2 global4 global5 shared shared2 shared4 shared5; do
+for mode in global global2 global3 global4 shared shared2 shared3 shared4; do
   echo "=== $mode ==="
   ./build/submission --input "$IMG" --output "$OUT/out_${mode}.png" \
       --mode "$mode" --repeat 5 --warmup 1 \
