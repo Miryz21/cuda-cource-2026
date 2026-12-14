@@ -8,13 +8,14 @@ root не нужен: парсит уже экспортированные resul
     python3 tools/prof/render_ncu.py --no-charts # только таблицы
 
 Что строится:
-  * summary.md — таблица «конфиг × ключевые метрики» (канонические 8 режимов
-    и, если есть, развёртка по тайлам).
-  * chart_duration.png — длительность ядра по режимам.
+  * summary.md — таблица «конфиг × ключевые метрики» по размерам (канонические
+    8 режимов: 4096² — <mode>, 8192² — <mode>_8192; и, если есть, развёртка
+    по тайлам).
+  * chart_duration.png — длительность ядра по режимам (сабплоты по размерам).
   * chart_memory.png   — трафик иерархии памяти (DRAM / global-сектора /
     shared-wavefronts) по режимам.
-  * chart_stalls.png   — ста́ллы (barrier, long-scoreboard) и occupancy.
-  * chart_tiling.png   — развёртка по тайлам shared/shared2.
+  * chart_stalls.png   — ста́ллы (barrier, long-scoreboard) по режимам.
+  * chart_tiling.png   — развёртка по тайлам shared/shared2 (4096²).
 
 Графики дополнительно копируются в docs/images/ — results/ не попадает в git,
 а README должен ссылаться на файлы внутри репозитория.
@@ -173,7 +174,39 @@ def order_configs(names: list[str]) -> list[str]:
     return canon + rest
 
 
-def md_table(names: list[str], cfgs: dict[str, dict]) -> list[str]:
+def is_size_suffixed(name: str) -> bool:
+    """True для имён вида «<канонический режим>_<размер>» (global4_8192)."""
+    base, sep, suf = name.rpartition("_")
+    return bool(sep) and base in CANON_ORDER and suf.isdigit()
+
+
+def base_name(name: str) -> str:
+    """global4_8192 -> global4; без суффикса — как есть."""
+    return name.rpartition("_")[0] if is_size_suffixed(name) else name
+
+
+def size_groups(names: list[str]) -> dict[int, list[str]]:
+    """Канонические режимы по размерам входа: <mode> -> 4096², <mode>_<n> -> n.
+
+    Значения — полные имена конфигов (ключи cfgs); для подписи — base_name().
+    Имена развёртки по тайлам (shared_16x16 и т.п.) в группы не попадают.
+    """
+    groups: dict[int, list[str]] = {}
+    for n in names:
+        if n in CANON_ORDER:
+            size = 4096
+        elif is_size_suffixed(n):
+            size = int(n.rpartition("_")[2])
+        else:
+            continue
+        groups.setdefault(size, []).append(n)
+    for g in groups.values():
+        g.sort(key=lambda n: CANON_ORDER.index(base_name(n)))
+    return groups
+
+
+def md_table(names: list[str], cfgs: dict[str, dict],
+             display: dict[str, str] | None = None) -> list[str]:
     header = ["Конфиг"] + [lbl for _k, lbl in TABLE_COLS]
     sep = ["---"] * len(header)
     lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(sep) + " |"]
@@ -181,7 +214,7 @@ def md_table(names: list[str], cfgs: dict[str, dict]) -> list[str]:
     for n in names:
         if n not in cfgs:
             continue
-        row = [f"`{n}`"]
+        row = [f"`{(display or {}).get(n, n)}`"]
         for k, _lbl in TABLE_COLS:
             row.append(fmt(cfgs[n].get(k, float("nan")), spec[k]))
         lines.append("| " + " | ".join(row) + " |")
@@ -203,68 +236,86 @@ def make_charts(names: list[str], cfgs: dict[str, dict]) -> list[str]:
         d = cfgs.get(n, {}).get("dur", float("nan"))
         return d == d  # != nan
 
-    # Основные графики — канонические 8 режимов (чистое сравнение методов).
-    labels = [n for n in names if n in CANON_ORDER and _has_dur(n)]
-    if not labels:
+    # Основные графики — канонические режимы по размерам (сабплоты: 4096²,
+    # 8192², ...); чистое сравнение методов внутри каждого размера.
+    groups = {s: [n for n in g if _has_dur(n)] for s, g in size_groups(names).items()}
+    sizes = sorted(s for s, g in groups.items() if g)
+    if not sizes:
         return made
-    x = range(len(labels))
+    multi = len(sizes) > 1
+
+    def _new_fig():
+        if multi:
+            fig, axes = plt.subplots(
+                1, len(sizes), figsize=(6.4 * len(sizes), 4.2), squeeze=False)
+            return fig, list(axes[0])
+        fig, ax = plt.subplots(figsize=(9, 4.2))
+        return fig, [ax]
+
+    def _save(fig, path):
+        fig.tight_layout()
+        fig.savefig(path, dpi=130)
+        plt.close(fig)
+        made.append(path.name)
+
+    def _axes_setup(ax, labels, title):
+        ax.set_xticks(range(len(labels)))
+        ax.set_xticklabels(labels, rotation=30, ha="right")
+        ax.set_title(title)
 
     # 1) длительность
-    fig, ax = plt.subplots(figsize=(9, 4.2))
-    dur = [cfgs[n]["dur"] for n in labels]
-    bars = ax.bar([i for i in x], dur, color="#4477aa")
-    ax.set_xticks(list(x))
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.set_ylabel("длительность ядра, мкс")
-    ax.set_title("Собель 4096²: длительность ядра по режимам (ncu, --set full)")
-    for b, d in zip(bars, dur):
-        ax.text(b.get_x() + b.get_width() / 2, d, f"{d:.1f}", ha="center", va="bottom", fontsize=8)
-    ax.grid(axis="y", alpha=0.3)
-    fig.tight_layout()
-    p = NCU_DIR / "chart_duration.png"
-    fig.savefig(p, dpi=130)
-    plt.close(fig)
-    made.append(p.name)
+    fig, axes = _new_fig()
+    for ax, size in zip(axes, sizes):
+        labels = groups[size]
+        dur = [cfgs[n]["dur"] for n in labels]
+        bars = ax.bar(range(len(labels)), dur, color="#4477aa")
+        _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
+        ax.grid(axis="y", alpha=0.3)
+        for b, d in zip(bars, dur):
+            ax.text(b.get_x() + b.get_width() / 2, d, f"{d:.1f}",
+                    ha="center", va="bottom", fontsize=8)
+    axes[0].set_ylabel("длительность ядра, мкс")
+    fig.suptitle("Собель: длительность ядра по режимам (ncu, --set full)")
+    _save(fig, NCU_DIR / "chart_duration.png")
 
     # 2) трафик памяти: DRAM чтение (МБ) + global ld (M сект) + shared (M wavefr), log
-    fig, ax = plt.subplots(figsize=(9, 4.2))
     width = 0.27
-    dram = [cfgs[n].get("dram_rd", float("nan")) for n in labels]
-    gld = [cfgs[n].get("gld", float("nan")) for n in labels]
-    shwf = [cfgs[n].get("sh_wf", float("nan")) for n in labels]
-    ax.bar([i - width for i in x], dram, width, label="DRAM чтение, МБ", color="#cc3311")
-    ax.bar([i for i in x], gld, width, label="global ld, M секторов", color="#4477aa")
-    ax.bar([i + width for i in x], shwf, width, label="shared, M wavefronts", color="#228833")
-    ax.set_yscale("log")
-    ax.set_xticks(list(x))
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.set_ylabel("объём (лог. шкала)")
-    ax.set_title("Иерархия памяти: DRAM vs global vs shared трафик по режимам")
-    ax.legend()
-    ax.grid(axis="y", alpha=0.3, which="both")
-    fig.tight_layout()
-    p = NCU_DIR / "chart_memory.png"
-    fig.savefig(p, dpi=130)
-    plt.close(fig)
-    made.append(p.name)
+    fig, axes = _new_fig()
+    for ax, size in zip(axes, sizes):
+        labels = groups[size]
+        dram = [cfgs[n].get("dram_rd", float("nan")) for n in labels]
+        gld = [cfgs[n].get("gld", float("nan")) for n in labels]
+        shwf = [cfgs[n].get("sh_wf", float("nan")) for n in labels]
+        ax.bar([i - width for i in range(len(labels))], dram, width,
+               label="DRAM чтение, МБ", color="#cc3311")
+        ax.bar(range(len(labels)), gld, width,
+               label="global ld, M секторов", color="#4477aa")
+        ax.bar([i + width for i in range(len(labels))], shwf, width,
+               label="shared, M wavefronts", color="#228833")
+        ax.set_yscale("log")
+        _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
+        ax.grid(axis="y", alpha=0.3, which="both")
+    axes[0].set_ylabel("объём (лог. шкала)")
+    axes[0].legend(fontsize=8)
+    fig.suptitle("Иерархия памяти: DRAM vs global vs shared трафик по режимам")
+    _save(fig, NCU_DIR / "chart_memory.png")
 
     # 3) ста́ллы + occupancy
-    fig, ax = plt.subplots(figsize=(9, 4.2))
-    bar = [cfgs[n].get("stall_bar", float("nan")) for n in labels]
-    mem = [cfgs[n].get("stall_mem", float("nan")) for n in labels]
-    ax.bar([i - width / 2 for i in x], bar, width, label="ста́лл barrier", color="#4477aa")
-    ax.bar([i + width / 2 for i in x], mem, width, label="ста́лл long-scoreboard", color="#cc3311")
-    ax.set_xticks(list(x))
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.set_ylabel("ста́ллы на issued-inst (ratio)")
-    ax.set_title("Ста́ллы по режимам (ожидаемо: barrier у shared, memory у global)")
-    ax.legend()
-    ax.grid(axis="y", alpha=0.3)
-    fig.tight_layout()
-    p = NCU_DIR / "chart_stalls.png"
-    fig.savefig(p, dpi=130)
-    plt.close(fig)
-    made.append(p.name)
+    fig, axes = _new_fig()
+    for ax, size in zip(axes, sizes):
+        labels = groups[size]
+        bar = [cfgs[n].get("stall_bar", float("nan")) for n in labels]
+        mem = [cfgs[n].get("stall_mem", float("nan")) for n in labels]
+        ax.bar([i - width / 2 for i in range(len(labels))], bar, width,
+               label="ста́лл barrier", color="#4477aa")
+        ax.bar([i + width / 2 for i in range(len(labels))], mem, width,
+               label="ста́лл long-scoreboard", color="#cc3311")
+        _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
+        ax.grid(axis="y", alpha=0.3)
+    axes[0].set_ylabel("ста́ллы на issued-inst (ratio)")
+    axes[0].legend(fontsize=8)
+    fig.suptitle("Ста́ллы по режимам (ожидаемо: barrier у shared, memory у global)")
+    _save(fig, NCU_DIR / "chart_stalls.png")
 
     # 4) Развёртка по тайлам: длительность vs размер тайла (shared / shared2).
     sweep_order = [
@@ -323,10 +374,9 @@ def main() -> int:
     names = order_configs(list(cfgs.keys()))
 
     out: list[str] = []
-    out.append("# Сводка ncu (Lab 3, 4096²)\n")
+    out.append("# Сводка ncu (Lab 3)\n")
     out.append("_Источник: `results/ncu/*.csv` (`ncu --set full`, один замерный запуск ядра)._")
     out.append("_Строит: `python3 tools/prof/render_ncu.py`._\n")
-    canon = [n for n in names if n in CANON_ORDER]
 
     def sweep_key(n: str):
         method, _sep, tile = n.partition("_")
@@ -339,10 +389,16 @@ def main() -> int:
             area, wid = 0, 0
         return (mrank, area, wid)
 
-    sweep = sorted((n for n in names if n not in CANON_ORDER), key=sweep_key)
-    out.append("## Канонические режимы\n")
-    out.extend(md_table(canon, cfgs))
-    out.append("")
+    groups = size_groups(names)
+    for size in sorted(groups):
+        out.append(f"## Канонические режимы, {size}²\n")
+        out.extend(md_table(groups[size], cfgs,
+                            {n: base_name(n) for n in groups[size]}))
+        out.append("")
+    sweep = sorted(
+        (n for n in names if n not in CANON_ORDER and not is_size_suffixed(n)),
+        key=sweep_key,
+    )
     if sweep:
         out.append("## Развёртка по тайлам (shared / shared2)\n")
         out.extend(md_table(sweep, cfgs))
