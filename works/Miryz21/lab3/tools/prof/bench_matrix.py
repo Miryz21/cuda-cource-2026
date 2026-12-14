@@ -17,6 +17,7 @@ CUDA-события). GPU во время прогона должен быть �
 (большую синтетику генерирует tools/prof/run_big.sh <сторона>). Перед каждым
 размером проверяется свободная VRAM — при нехватке размер пропускается.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,23 +29,38 @@ from pathlib import Path
 
 LAB3 = Path(__file__).resolve().parent.parent.parent
 MODES = [
-    "global", "shared", "global2", "shared2",
-    "global3", "shared3", "global4", "shared4",
+    "global",
+    "shared",
+    "global2",
+    "shared2",
+    "global3",
+    "shared3",
+    "global4",
+    "shared4",
 ]
 
 
 def free_mib() -> int:
     out = subprocess.run(
         ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     return int(out.splitlines()[0])
 
 
 def once(binary: Path, img: Path, mode: str, repeat: int, out_png: Path) -> float:
     cmd = [
-        str(binary), "--input", str(img), "--output", str(out_png),
-        "--repeat", str(repeat), "--mode", mode,
+        str(binary),
+        "--input",
+        str(img),
+        "--output",
+        str(out_png),
+        "--repeat",
+        str(repeat),
+        "--mode",
+        mode,
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:

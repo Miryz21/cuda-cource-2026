@@ -205,8 +205,9 @@ def size_groups(names: list[str]) -> dict[int, list[str]]:
     return groups
 
 
-def md_table(names: list[str], cfgs: dict[str, dict],
-             display: dict[str, str] | None = None) -> list[str]:
+def md_table(
+    names: list[str], cfgs: dict[str, dict], display: dict[str, str] | None = None
+) -> list[str]:
     header = ["Конфиг"] + [lbl for _k, lbl in TABLE_COLS]
     sep = ["---"] * len(header)
     lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(sep) + " |"]
@@ -246,8 +247,7 @@ def make_charts(names: list[str], cfgs: dict[str, dict]) -> list[str]:
 
     def _new_fig():
         if multi:
-            fig, axes = plt.subplots(
-                1, len(sizes), figsize=(6.4 * len(sizes), 4.2), squeeze=False)
+            fig, axes = plt.subplots(1, len(sizes), figsize=(6.4 * len(sizes), 4.2), squeeze=False)
             return fig, list(axes[0])
         fig, ax = plt.subplots(figsize=(9, 4.2))
         return fig, [ax]
@@ -272,8 +272,9 @@ def make_charts(names: list[str], cfgs: dict[str, dict]) -> list[str]:
         _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
         ax.grid(axis="y", alpha=0.3)
         for b, d in zip(bars, dur):
-            ax.text(b.get_x() + b.get_width() / 2, d, f"{d:.1f}",
-                    ha="center", va="bottom", fontsize=8)
+            ax.text(
+                b.get_x() + b.get_width() / 2, d, f"{d:.1f}", ha="center", va="bottom", fontsize=8
+            )
     axes[0].set_ylabel("длительность ядра, мкс")
     fig.suptitle("Собель: длительность ядра по режимам (ncu, --set full)")
     _save(fig, NCU_DIR / "chart_duration.png")
@@ -286,12 +287,21 @@ def make_charts(names: list[str], cfgs: dict[str, dict]) -> list[str]:
         dram = [cfgs[n].get("dram_rd", float("nan")) for n in labels]
         gld = [cfgs[n].get("gld", float("nan")) for n in labels]
         shwf = [cfgs[n].get("sh_wf", float("nan")) for n in labels]
-        ax.bar([i - width for i in range(len(labels))], dram, width,
-               label="DRAM чтение, МБ", color="#cc3311")
-        ax.bar(range(len(labels)), gld, width,
-               label="global ld, M секторов", color="#4477aa")
-        ax.bar([i + width for i in range(len(labels))], shwf, width,
-               label="shared, M wavefronts", color="#228833")
+        ax.bar(
+            [i - width for i in range(len(labels))],
+            dram,
+            width,
+            label="DRAM чтение, МБ",
+            color="#cc3311",
+        )
+        ax.bar(range(len(labels)), gld, width, label="global ld, M секторов", color="#4477aa")
+        ax.bar(
+            [i + width for i in range(len(labels))],
+            shwf,
+            width,
+            label="shared, M wavefronts",
+            color="#228833",
+        )
         ax.set_yscale("log")
         _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
         ax.grid(axis="y", alpha=0.3, which="both")
@@ -306,10 +316,20 @@ def make_charts(names: list[str], cfgs: dict[str, dict]) -> list[str]:
         labels = groups[size]
         bar = [cfgs[n].get("stall_bar", float("nan")) for n in labels]
         mem = [cfgs[n].get("stall_mem", float("nan")) for n in labels]
-        ax.bar([i - width / 2 for i in range(len(labels))], bar, width,
-               label="ста́лл barrier", color="#4477aa")
-        ax.bar([i + width / 2 for i in range(len(labels))], mem, width,
-               label="ста́лл long-scoreboard", color="#cc3311")
+        ax.bar(
+            [i - width / 2 for i in range(len(labels))],
+            bar,
+            width,
+            label="ста́лл barrier",
+            color="#4477aa",
+        )
+        ax.bar(
+            [i + width / 2 for i in range(len(labels))],
+            mem,
+            width,
+            label="ста́лл long-scoreboard",
+            color="#cc3311",
+        )
         _axes_setup(ax, [base_name(n) for n in labels], f"{size}²")
         ax.grid(axis="y", alpha=0.3)
     axes[0].set_ylabel("ста́ллы на issued-inst (ratio)")
@@ -392,8 +412,7 @@ def main() -> int:
     groups = size_groups(names)
     for size in sorted(groups):
         out.append(f"## Канонические режимы, {size}²\n")
-        out.extend(md_table(groups[size], cfgs,
-                            {n: base_name(n) for n in groups[size]}))
+        out.extend(md_table(groups[size], cfgs, {n: base_name(n) for n in groups[size]}))
         out.append("")
     sweep = sorted(
         (n for n in names if n not in CANON_ORDER and not is_size_suffixed(n)),
