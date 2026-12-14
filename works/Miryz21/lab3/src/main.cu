@@ -2,9 +2,11 @@
 //
 // Читает 8-битный PNG (--input, RGB или grayscale), переводит в grayscale на
 // хосте по целочисленной формуле Y = (299R + 587G + 114B + 500) / 1000,
-// применяет оператор Собеля ядром global / global2 / shared / shared2 и пишет
-// одноканальный 8-битный PNG (--output) того же размера. Время замеряется
-// раздельно: чтение+grayscale, H2D, ядро (медиана после прогрева), D2H, запись.
+// применяет оператор Собеля ядром одного из восьми режимов (четыре метода ×
+// naive/tiled: global / global2 / global4 / global5 / shared / shared2 /
+// shared4 / shared5) и пишет одноканальный 8-битный PNG (--output) того же
+// размера. Время замеряется раздельно: чтение+grayscale, H2D, ядро (медиана
+// после прогрева), D2H, запись.
 // Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные аргументы или
 // вход.
 
@@ -57,23 +59,37 @@ struct Options {
 
 void PrintHelp() {
   std::cout
-      << "Lab 3: оператор Собеля на GPU (global / shared / shared2).\n"
-         "Использование: ./submission --input <файл.png> --output <файл.png> "
-         "[--mode global|global2|shared|shared2] [--tile-w N] [--tile-h N] "
+      << "Lab 3: оператор Собеля на GPU (четыре метода × naive/tiled ядра).\n"
+      << "Использование: ./submission --input <файл.png> --output <файл.png> "
+         "[--mode "
+         "global|global2|global4|global5|shared|shared2|shared4|shared5] "
+         "[--tile-w N] [--tile-h N] "
          "[--repeat n] [--warmup n]\n"
          "Вход: 8-битный PNG без прозрачности (RGB или готовый grayscale). "
          "Выход: одноканальный 8-битный PNG того же размера.\n"
          "Grayscale: Y = (299R + 587G + 114B + 500) / 1000 (целочисленное "
          "деление).\n"
-         "Режимы: global — окно 3×3 читается из global memory (по умолчанию); "
-         "global2 — 2×2 выхода на поток прямо из global (union-окно 5×5 в "
-         "регистрах); shared — тайл с halo ширины 1 в shared memory; shared2 — "
-         "тайл с halo ширины 2, один поток считает 2×2 выхода. Конфигурации "
-         "тайла: shared "
-         "— 16x16, 16x32, 32x8, 32x16, 32x32, 32x64, 64x8, 64x16, 64x32, "
-         "128x8, 128x16 (блок не более 1024 потоков); shared2 — 32x32, 32x64, "
-         "64x16, 64x32, 128x16. По умолчанию: shared 32x8, shared2 64x16, в "
-         "global тайловые параметры игнорируются.\n"
+         "Режимы — четыре метода, у каждого простой (naive) вариант, читающий "
+         "из global memory, и tiled-вариант, грузующий данные в shared memory "
+         "(экономия обращений):\n"
+         "  метод 1, горизонтальный последовательный проход по матрице: global "
+         "— окно 3×3 читается из global memory (по умолчанию); shared — тайл с "
+         "halo ширины 1 в shared memory;\n"
+         "  метод 2, квадратное ядро 2×2 (4 значения на поток): global2 — "
+         "union-окно 5×5 в регистрах; shared2 — тайл с halo ширины 2, один "
+         "поток считает 2×2 выхода;\n"
+         "  метод 3, скользящее вертикальное окно в виде столбца: global4 / "
+         "shared4 — поток считает 8 выходов столбца, окно едет вниз (shared4 — "
+         "из тайла 34x66);\n"
+         "  метод 4, скользящее окно ширины 2: global5 / shared5 — поток "
+         "считает 2 колонки на 8 строк (окно-полоса 3x4 едет вниз; shared5 — "
+         "из "
+         "тайла 66x66 с halo 1).\n"
+         "Конфигурации тайла: shared — 16x16, 16x32, 32x8, 32x16, 32x32, "
+         "64x8, 64x16, 128x8 (блок не более 1024 потоков); "
+         "shared2 — 32x32, 32x64, 64x16, 64x32, 128x16. По умолчанию: shared "
+         "32x8, shared2 64x16; в global-режимах тайловые параметры "
+         "игнорируются.\n"
          "На внешней рамке выход равен нулю; при ширине или высоте меньше трёх "
          "нулевым будет всё изображение.\n"
          "--repeat — число замеров ядра после прогрева (по умолчанию 10); "
@@ -185,9 +201,11 @@ int FinalizeOptions(Options &opt) {
     std::cerr << "Обязательны --input и --output (--help покажет справку)\n";
     return 2;
   }
-  if (opt.mode != "global" && opt.mode != "global2" && opt.mode != "shared" &&
-      opt.mode != "shared2") {
-    std::cerr << "--mode: ожидалось global, global2, shared или shared2\n";
+  if (opt.mode != "global" && opt.mode != "global2" && opt.mode != "global4" &&
+      opt.mode != "global5" && opt.mode != "shared" && opt.mode != "shared2" &&
+      opt.mode != "shared4" && opt.mode != "shared5") {
+    std::cerr << "--mode: ожидалось global, global2, global4, global5, "
+                 "shared, shared2, shared4 или shared5\n";
     return 2;
   }
   if (opt.repeat < 1 || opt.warmup < 1) {
@@ -206,6 +224,16 @@ int FinalizeOptions(Options &opt) {
     // тайлов нет; блок 32×16 потоков закрывает 64×32 выходов
     opt.tile_w = 64;
     opt.tile_h = 32;
+  }
+  if ((opt.mode == "global4" || opt.mode == "shared4") && opt.tile_w < 0) {
+    // тайлов нет; блок 32×8 закрывает 32 колонки и 8*8=64 строки
+    opt.tile_w = 32;
+    opt.tile_h = 64;
+  }
+  if ((opt.mode == "global5" || opt.mode == "shared5") && opt.tile_w < 0) {
+    // тайлов нет; блок 32×8 закрывает 2*32=64 колонки и 8*8=64 строки
+    opt.tile_w = 64;
+    opt.tile_h = 64;
   }
   if (opt.mode != "global" && (opt.tile_w < 1 || opt.tile_h < 1)) {
     std::cerr << "Для shared-режимов --tile-w и --tile-h должны быть "
@@ -394,9 +422,17 @@ int RunFilter(const Options &opt) {
   const float write_ms =
       std::chrono::duration<float, std::milli>(t_write1 - t_write0).count();
 
-  const int div = (opt.mode == "shared2" || opt.mode == "global2") ? 2 : 1;
-  const int block_x = opt.mode == "global" ? 32 : opt.tile_w / div;
-  const int block_y = opt.mode == "global" ? 8 : opt.tile_h / div;
+  // Блок из tile/block-размеров режима: global — 32×8; global2/shared2 —
+  // tile/2 по обеим осям; shared — блок = тайл.
+  int block_x = 32;
+  int block_y = 8;
+  if (opt.mode == "global2" || opt.mode == "shared2") {
+    block_x = opt.tile_w / 2;
+    block_y = opt.tile_h / 2;
+  } else if (opt.mode == "shared") {
+    block_x = opt.tile_w;
+    block_y = opt.tile_h;
+  }
   const int grid_x = (w + opt.tile_w - 1) / opt.tile_w;
   const int grid_y = (h + opt.tile_h - 1) / opt.tile_h;
 
