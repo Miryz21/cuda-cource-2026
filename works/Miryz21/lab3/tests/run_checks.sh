@@ -28,6 +28,11 @@ run() {
     local extra=("$@")
     for f in data/*.png; do
         base=$(basename "$f" .png)
+        # Гигантская синтетика не участвует в проверках: на неё не хватает
+        # VRAM (вход+выход на GPU). Она меряется tools/prof/run_big.sh.
+        case "$base" in
+            synth_*) continue ;;
+        esac
         out="results/${base}.${name}.png"
         ./build/submission --input "$f" --output "$out" --mode "$mode" \
             "${extra[@]}" --repeat 3 >/dev/null
@@ -37,6 +42,10 @@ run() {
 
 run global global
 run global2 global2
+run global4 global4
+run shared4 shared4
+run global5 global5
+run shared5 shared5
 for t in "16 16" "32 16" "32 8" "64 16" "128 8"; do
     run shared "shared.${t// /x}" --tile-w "${t% *}" --tile-h "${t#* }"
 done

@@ -5,8 +5,10 @@
 domain): astronaut 512², moon 1024², chelsea 2048², coffee 4096²
 (astronaut — RGB, остальные — grayscale; LANCZOS-апскейл до нужного
 размера). Без scikit-image — фолбэк на синтетику (шум + градиенты +
-детали). Запускает submission в режимах global / global2 / shared / shared2 с
-разными тайлами и собирает медиану времени ядра в results/timing.csv.
+детали). Запускает submission во всех восьми режимах (четыре метода ×
+naive/tiled: global / global2 / global4 / global5 / shared / shared2 /
+shared4 / shared5) с разными тайлами и собирает медиану времени ядра в
+results/timing.csv.
 """
 
 import csv
@@ -83,7 +85,14 @@ def main() -> int:
         img = real_photo(w, h)
         if img is None:
             img = make_photo(w, h, seed=7)
-        cfgs: list[tuple[str, tuple[int, int] | None]] = [("global", None), ("global2", None)]
+        cfgs: list[tuple[str, tuple[int, int] | None]] = [
+            ("global", None),
+            ("global2", None),
+            ("global4", None),
+            ("shared4", None),
+            ("global5", None),
+            ("shared5", None),
+        ]
         cfgs += [("shared", t) for t in tiles_shared]
         cfgs += [("shared2", t) for t in tiles_shared2]
         for mode, tile in cfgs:
