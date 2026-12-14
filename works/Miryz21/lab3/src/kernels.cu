@@ -122,6 +122,14 @@ __device__ __forceinline__ int TileAt(const uint8_t *tile, int tile_stride,
   return tile[r * tile_stride + c];
 }
 
+// Пара соседних колонок строки тайла одним 16-битным чтением: вызывающий
+// обязан передать чётные c и чётный tile_stride — тогда адрес выровнен, а
+// низший байт слова приходится на колонку c (little-endian).
+__device__ __forceinline__ uint16_t PairAt(const uint8_t *tile, int tile_stride,
+                                           int r, int c) {
+  return *reinterpret_cast<const uint16_t *>(tile + r * tile_stride + c);
+}
+
 // Рамочный пиксель (включая углы): выход обнуляется, Собель не считается.
 __device__ __forceinline__ bool OnFrame(int x, int y, int w, int h) {
   return x == 0 || y == 0 || x == w - 1 || y == h - 1;
@@ -551,7 +559,12 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
 }
 
 // Вычислительная фаза метода 4: вертикальный сдвиг окна 2×8 из тайла; на шаг
-// подгружается одна новая нижняя строка из 4 пикселей тайла.
+// подгружается одна новая нижняя строка из 4 пикселей тайла. Раскладка тайла
+// (только метод 4): колонки 0..63 — тело (образ bx0+k), колонка 64 — правый
+// halo (bx0+64), колонка 65 — левый halo (bx0-1). Колонки окна потока tx:
+// 2tx-1..2tx+2: пара (2tx, 2tx+1) читается одним 16-битным LDS (c чётный,
+// шаг строки 80 чётный — адрес выровнен), левая и правая колонки — одиночные
+// байты. Выход побитово совпадает с попиксельным чтением.
 __device__ __forceinline__ void PairFromTile(const uint8_t *tile,
                                              int tile_stride, uint8_t *out,
                                              int w, int h, int x0, int y0,
@@ -559,23 +572,28 @@ __device__ __forceinline__ void PairFromTile(const uint8_t *tile,
   if (x0 >= w || y0 >= h) {
     return;
   }
-  int t0 = TileAt(tile, tile_stride, tr, c);
-  int t1 = TileAt(tile, tile_stride, tr, c + 1);
-  int t2 = TileAt(tile, tile_stride, tr, c + 2);
-  int t3 = TileAt(tile, tile_stride, tr, c + 3);
-  int m0 = TileAt(tile, tile_stride, tr + 1, c);
-  int m1 = TileAt(tile, tile_stride, tr + 1, c + 1);
-  int m2 = TileAt(tile, tile_stride, tr + 1, c + 2);
-  int m3 = TileAt(tile, tile_stride, tr + 1, c + 3);
+  const int cl = c == 0 ? 65 : c - 1;  // левая колонка (у tx=0 — левый halo)
+  const uint16_t tp = PairAt(tile, tile_stride, tr, c);
+  const uint16_t mp = PairAt(tile, tile_stride, tr + 1, c);
+  int t0 = TileAt(tile, tile_stride, tr, cl);
+  int t1 = tp & 0xFF;
+  int t2 = tp >> 8;
+  int t3 = TileAt(tile, tile_stride, tr, c + 2);
+  int m0 = TileAt(tile, tile_stride, tr + 1, cl);
+  int m1 = mp & 0xFF;
+  int m2 = mp >> 8;
+  int m3 = TileAt(tile, tile_stride, tr + 1, c + 2);
   for (int i = 0; i < rows_per_thread; ++i) {
     const int y = y0 + i;
     if (y >= h) {
       return;
     }
-    const int b0 = TileAt(tile, tile_stride, tr + i + 2, c);
-    const int b1 = TileAt(tile, tile_stride, tr + i + 2, c + 1);
-    const int b2 = TileAt(tile, tile_stride, tr + i + 2, c + 2);
-    const int b3 = TileAt(tile, tile_stride, tr + i + 2, c + 3);
+    const int br = tr + i + 2;
+    const uint16_t bp = PairAt(tile, tile_stride, br, c);
+    const int b0 = TileAt(tile, tile_stride, br, cl);
+    const int b1 = bp & 0xFF;
+    const int b2 = bp >> 8;
+    const int b3 = TileAt(tile, tile_stride, br, c + 2);
     const int gx0 = (t2 + 2 * m2 + b2) - (t0 + 2 * m0 + b0);
     const int gx1 = (t3 + 2 * m3 + b3) - (t1 + 2 * m1 + b1);
     const int gy0 = (b0 + 2 * b1 + b2) - (t0 + 2 * t1 + t2);
@@ -592,32 +610,68 @@ __device__ __forceinline__ void PairFromTile(const uint8_t *tile,
   }
 }
 
+// Быстрая загрузка тайла для внутренних блоков при w, кратном 16: тело —
+// 66 строк × 4 чанка по 16 байт = 264 копий uint4 (LDG.E.128 + STS.128 —
+// одна пара инструкций на 16 пикселей вместо шестнадцати байтовых пар),
+// чанки раздаются линейно по 256 потокам (~1 чанк на поток); halo-колонки
+// 64, 65 — 132 байта за один проход. Проверок границ нет: блок целиком
+// внутри кадра. Выравнивание: начало строки (by0-1+r)*w + bx0 кратно 16
+// (w % 16 == 0, bx0 кратен 64), шаг тайла 80 кратен 16.
+__device__ __forceinline__ void LoadTileFast(const uint8_t *__restrict__ in,
+                                             uint8_t *tile, int tile_stride,
+                                             int w, int bx0, int by0, int t,
+                                             int tile_rows) {
+  for (int cix = t; cix < tile_rows * 4; cix += 256) {
+    const int r = cix >> 2;
+    const uint4 v = __ldg(reinterpret_cast<const uint4 *>(
+        in + (by0 - 1 + r) * w + bx0 + (cix & 3) * 16));
+    *reinterpret_cast<uint4 *>(tile + r * tile_stride + (cix & 3) * 16) = v;
+  }
+  if (t < 2 * tile_rows) {  // halo: колонка 64 — правая, 65 — левая
+    const int r = t % tile_rows;
+    const int right = t < tile_rows;
+    tile[r * tile_stride + (right ? 64 : 65)] =
+        in[(by0 - 1 + r) * w + (right ? bx0 + 64 : bx0 - 1)];
+  }
+}
+
 // Tiled: тот же вертикальный сдвиг 2×8 на поток из shared-тайла (64+2)×
-// (64+2) с halo 1: блок 32×8 закрывает 64×64 выходов (4356 байт тайла,
-// прочитано 4356 на 4096 выходов — 1.06 пикселя на выход). Тело тайла
-// грузится строками по два 32-байтных чанка на строку (чанк коалесцирован),
-// halo-столбцы — отдельным проходом.
+// (64+2) с halo 1: блок 32×8 закрывает 64×64 выходов. По ncu SOL ядра метода
+// упираются в выдачу инструкций (SM throughput 85.6% против DRAM 44-54%),
+// и загрузочная фаза была дорогой: 18 байтовых загрузок на поток через
+// GrayAt с клампингом плюс 18 записей в shared. У внутренних блоков с
+// w, кратным 16, тело грузится чанками uint4 (LoadTileFast — одна пара
+// 128-битных инструкций на 16 пикселей вместо шестнадцати байтовых пар),
+// краевые блоки и нечётное w идут байтовым путём с клампингом GrayAt.
+// Раскладка тайла: колонки 0..63 — тело, 64 — правый halo, 65 — левый
+// halo, шаг 80 (строка кратка 16 байтам). Выход побитово идентичен
+// байтовой загрузке на всех путях.
 __global__ void __launch_bounds__(32 * 8)
     SobelShared4(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
                  int w, int h) {
-  constexpr int block_cols = 64;  // выходов колонок на блок
-  constexpr int tile_cols = block_cols + 2;  // 66 = строка тайла
+  constexpr int tile_cols = 80;  // 64 тела + 2 halo + 14 выравнивающих
   constexpr int tile_rows = 8 * rows_per_thread + 2;  // 66 строк тайла
-  __shared__ uint8_t tile[tile_rows][tile_cols];
-  const int bx0 = blockIdx.x * block_cols;
+  __shared__ __align__(16) uint8_t tile[tile_rows][tile_cols];
+  const int bx0 = blockIdx.x * 64;
   const int by0 = blockIdx.y * 8 * rows_per_thread;
-  for (int r = threadIdx.y; r < tile_rows; r += 8) {
-    tile[r][threadIdx.x + 1] =
-        static_cast<uint8_t>(GrayAt(in, w, h, bx0 + threadIdx.x, by0 - 1 + r));
-    tile[r][threadIdx.x + 33] = static_cast<uint8_t>(
-        GrayAt(in, w, h, bx0 + 32 + threadIdx.x, by0 - 1 + r));
-  }
   const int t = threadIdx.y * 32 + threadIdx.x;
-  if (t < 2 * tile_rows) {  // 132 ≤ 256: halo-столбцы за один проход
-    const int r = t % tile_rows;
-    const int c = t < tile_rows ? 0 : tile_cols - 1;
-    tile[r][c] =
-        static_cast<uint8_t>(GrayAt(in, w, h, bx0 - 1 + c, by0 - 1 + r));
+  const bool fast = bx0 >= 1 && bx0 + 64 < w && by0 >= 1 &&
+                    by0 + tile_rows - 2 < h && w % 16 == 0;
+  if (fast) {
+    LoadTileFast(in, &tile[0][0], tile_cols, w, bx0, by0, t, tile_rows);
+  } else {
+    for (int r = threadIdx.y; r < tile_rows; r += 8) {
+      tile[r][threadIdx.x] = static_cast<uint8_t>(
+          GrayAt(in, w, h, bx0 + threadIdx.x, by0 - 1 + r));
+      tile[r][32 + threadIdx.x] = static_cast<uint8_t>(
+          GrayAt(in, w, h, bx0 + 32 + threadIdx.x, by0 - 1 + r));
+    }
+    if (t < 2 * tile_rows) {  // 132 ≤ 256: halo-столбцы за один проход
+      const int r = t % tile_rows;
+      const int right = t < tile_rows;
+      tile[r][right ? 64 : 65] = static_cast<uint8_t>(
+          GrayAt(in, w, h, right ? bx0 + 64 : bx0 - 1, by0 - 1 + r));
+    }
   }
   __syncthreads();
   PairFromTile(&tile[0][0], tile_cols, out, w, h, bx0 + threadIdx.x * 2,
