@@ -195,54 +195,84 @@ int ParseOneArg(int &i, int argc, char **argv, Options &opt) {
   return 0;
 }
 
-// Валидация разобранных опций и подстановка значений по умолчанию.
-int FinalizeOptions(Options &opt) {
+// Имя режима входит в список восьми: global, global2..4, shared, shared2..4.
+bool IsKnownMode(const std::string &mode) {
+  return mode == "global" || mode == "global2" || mode == "global3" ||
+         mode == "global4" || mode == "shared" || mode == "shared2" ||
+         mode == "shared3" || mode == "shared4";
+}
+
+// Обязательные аргументы, имя режима и положительность repeat/warmup.
+bool ValidateOptions(const Options &opt) {
   if (opt.input.empty() || opt.output.empty()) {
     std::cerr << "Обязательны --input и --output (--help покажет справку)\n";
-    return 2;
+    return false;
   }
-  if (opt.mode != "global" && opt.mode != "global2" && opt.mode != "global3" &&
-      opt.mode != "global4" && opt.mode != "shared" && opt.mode != "shared2" &&
-      opt.mode != "shared3" && opt.mode != "shared4") {
+  if (!IsKnownMode(opt.mode)) {
     std::cerr << "--mode: ожидалось global, global2, global3, global4, "
                  "shared, shared2, shared3 или shared4\n";
-    return 2;
+    return false;
   }
   if (opt.repeat < 1 || opt.warmup < 1) {
     std::cerr << "--repeat/--warmup: ожидалось положительное число\n";
-    return 2;
+    return false;
   }
-  if (opt.mode == "shared" && opt.tile_w < 0) {
-    opt.tile_w = 32;
-    opt.tile_h = 8;
-  }
-  if (opt.mode == "shared2" && opt.tile_w < 0) {
-    opt.tile_w = 64;
-    opt.tile_h = 16;
-  }
+  return true;
+}
+
+// Конфигурация тайла по умолчанию для печати block/grid: global2 и global
+// тайлов не используют и печатают фиксированную конфигурацию; у tiled-режимов
+// без явного --tile-w подставляется дефолт метода.
+void ApplyTileDefaults(Options &opt) {
   if (opt.mode == "global2") {
     // тайлов нет; блок 32×16 потоков закрывает 64×32 выходов
     opt.tile_w = 64;
     opt.tile_h = 32;
-  }
-  if ((opt.mode == "global3" || opt.mode == "shared3") && opt.tile_w < 0) {
-    // тайлов нет; блок 32×8 закрывает 32 колонки и 8*8=64 строки
-    opt.tile_w = 32;
-    opt.tile_h = 64;
-  }
-  if ((opt.mode == "global4" || opt.mode == "shared4") && opt.tile_w < 0) {
-    // тайлов нет; блок 32×8 закрывает 2*32=64 колонки и 8*8=64 строки
-    opt.tile_w = 64;
-    opt.tile_h = 64;
-  }
-  if (opt.mode != "global" && (opt.tile_w < 1 || opt.tile_h < 1)) {
-    std::cerr << "Для shared-режимов --tile-w и --tile-h должны быть "
-                 "положительными\n";
-    return 2;
+    return;
   }
   if (opt.mode == "global") {
     opt.tile_w = 32;
     opt.tile_h = 8;
+    return;
+  }
+  if (opt.tile_w >= 0) {
+    return;
+  }
+  if (opt.mode == "shared") {
+    opt.tile_w = 32;
+    opt.tile_h = 8;
+  } else if (opt.mode == "shared2") {
+    opt.tile_w = 64;
+    opt.tile_h = 16;
+  } else if (opt.mode == "global3" || opt.mode == "shared3") {
+    // тайлов нет; блок 32×8 закрывает 32 колонки и 8*8=64 строки
+    opt.tile_w = 32;
+    opt.tile_h = 64;
+  } else if (opt.mode == "global4" || opt.mode == "shared4") {
+    // тайлов нет; блок 32×8 закрывает 2*32=64 колонки и 8*8=64 строки
+    opt.tile_w = 64;
+    opt.tile_h = 64;
+  }
+}
+
+// Не-global режимы должны получить положительный тайл (явный или дефолтный).
+bool ValidateTile(const Options &opt) {
+  if (opt.mode != "global" && (opt.tile_w < 1 || opt.tile_h < 1)) {
+    std::cerr << "Для shared-режимов --tile-w и --tile-h должны быть "
+                 "положительными\n";
+    return false;
+  }
+  return true;
+}
+
+// Валидация разобранных опций и подстановка значений по умолчанию.
+int FinalizeOptions(Options &opt) {
+  if (!ValidateOptions(opt)) {
+    return 2;
+  }
+  ApplyTileDefaults(opt);
+  if (!ValidateTile(opt)) {
+    return 2;
   }
   return 0;
 }
@@ -390,38 +420,28 @@ int TransferAndRun(const Options &opt, int w, int h,
   return rc_d2h;
 }
 
-// Полный цикл: чтение+grayscale, GPU-часть, запись PNG, печать замеров.
-// Код возврата совпадает с контрактом: 0/1/2.
-int RunFilter(const Options &opt) {
-  const auto t_read0 = std::chrono::steady_clock::now();
-  int w = 0;
-  int h = 0;
-  std::vector<uint8_t> gray;
-  if (!LoadGray(opt.input, w, h, gray)) {
-    return 2;  // нечитаемый вход — неверные входные данные
-  }
-  const auto t_read1 = std::chrono::steady_clock::now();
-  const float read_ms =
-      std::chrono::duration<float, std::milli>(t_read1 - t_read0).count();
+// Чтение+grayscale с замером времени этапа; ms — время, мс.
+bool LoadGrayTimed(const std::string &path, int &w, int &h,
+                   std::vector<uint8_t> &gray, float &ms) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = LoadGray(path, w, h, gray);
+  const auto t1 = std::chrono::steady_clock::now();
+  ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+  return ok;
+}
 
-  float h2d_ms = 0.0f;
-  float d2h_ms = 0.0f;
-  std::vector<float> kernel_ms;
-  std::vector<uint8_t> out;
-  const int rc =
-      TransferAndRun(opt, w, h, gray, out, h2d_ms, d2h_ms, kernel_ms);
-  if (rc != 0) {
-    return rc;
-  }
+// Запись PNG с замером времени этапа; ms — время, мс.
+bool WriteGrayTimed(const std::string &path, int w, int h,
+                    const std::vector<uint8_t> &out, float &ms) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = WriteGray(path, w, h, out);
+  const auto t1 = std::chrono::steady_clock::now();
+  ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+  return ok;
+}
 
-  const auto t_write0 = std::chrono::steady_clock::now();
-  if (!WriteGray(opt.output, w, h, out)) {
-    return 1;
-  }
-  const auto t_write1 = std::chrono::steady_clock::now();
-  const float write_ms =
-      std::chrono::duration<float, std::milli>(t_write1 - t_write0).count();
-
+// Печать конфигурации запуска: блок и сетка по режиму и тайлу.
+void PrintConfig(int w, int h, const Options &opt) {
   // Блок из tile/block-размеров режима: global — 32×8; global2/shared2 —
   // tile/2 по обеим осям; shared — блок = тайл.
   int block_x = 32;
@@ -435,11 +455,39 @@ int RunFilter(const Options &opt) {
   }
   const int grid_x = (w + opt.tile_w - 1) / opt.tile_w;
   const int grid_y = (h + opt.tile_h - 1) / opt.tile_h;
-
   std::cout << "w=" << w << " h=" << h << " mode=" << opt.mode
             << " tile=" << opt.tile_w << "x" << opt.tile_h
             << " block=" << block_x << "x" << block_y << " grid=" << grid_x
             << "x" << grid_y << "\n";
+}
+
+// Полный цикл: чтение+grayscale, GPU-часть, запись PNG, печать замеров.
+// Код возврата совпадает с контрактом: 0/1/2.
+int RunFilter(const Options &opt) {
+  int w = 0;
+  int h = 0;
+  std::vector<uint8_t> gray;
+  float read_ms = 0.0f;
+  if (!LoadGrayTimed(opt.input, w, h, gray, read_ms)) {
+    return 2;  // нечитаемый вход — неверные входные данные
+  }
+
+  float h2d_ms = 0.0f;
+  float d2h_ms = 0.0f;
+  std::vector<float> kernel_ms;
+  std::vector<uint8_t> out;
+  const int rc =
+      TransferAndRun(opt, w, h, gray, out, h2d_ms, d2h_ms, kernel_ms);
+  if (rc != 0) {
+    return rc;
+  }
+
+  float write_ms = 0.0f;
+  if (!WriteGrayTimed(opt.output, w, h, out, write_ms)) {
+    return 1;
+  }
+
+  PrintConfig(w, h, opt);
   std::cout << std::fixed << std::setprecision(3);
   std::cout << "read+grayscale: " << read_ms << " ms\n";
   std::cout << "h2d: " << h2d_ms << " ms\n";

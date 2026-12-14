@@ -17,15 +17,15 @@
 //     shared2 — тот же тайл, что у метода 1, но halo ширины 2; один поток
 //               считает блок 2×2 выходов, переиспользуя общие пиксели.
 //   Метод 3 — скользящее вертикальное окно в виде столбца:
-//     global3 — поток считает kRowsPerThread выходов одного столбца, окно
+//     global3 — поток считает rows_per_thread выходов одного столбца, окно
 //               (три строки по 3 пикселя) сдвигается вниз в регистрах, на шаг
 //               подгружается одна новая нижняя строка (3 коалесцированных
 //               global-чтения);
 //     shared3 — то же скользящее окно из тайла 34×66 (блок 32×8, 8 строк
 //               тайла на поток) с halo 1.
-//   Метод 4 — скользящее окно ширины 2 и высотой kRowsPerThread (окно
+//   Метод 4 — скользящее окно ширины 2 и высотой rows_per_thread (окно
 //             помещается в регистры/тайл):
-//     global4 — поток считает 2 колонки × kRowsPerThread строк; окно-полоса
+//     global4 — поток считает 2 колонки × rows_per_thread строк; окно-полоса
 //               3 строки × 4 колонки (x0-1..x0+2) едет вниз: на шаг
 //               подгружается одна новая нижняя строка из 4 пикселей;
 //     shared4 — то же скользящее окно из тайла 66×66 с halo 1 (блок 32×8
@@ -116,6 +116,17 @@ __device__ __forceinline__ uint32_t LoadWord4(const uint8_t *__restrict__ in,
   return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
+// Пиксель shared-тайла: row-major, шаг строки — tile_stride.
+__device__ __forceinline__ int TileAt(const uint8_t *tile, int tile_stride,
+                                      int r, int c) {
+  return tile[r * tile_stride + c];
+}
+
+// Рамочный пиксель (включая углы): выход обнуляется, Собель не считается.
+__device__ __forceinline__ bool OnFrame(int x, int y, int w, int h) {
+  return x == 0 || y == 0 || x == w - 1 || y == h - 1;
+}
+
 // -----------------------------------------------------------------------------
 // Метод 1: горизонтальный последовательный проход по матрице изображения
 // -----------------------------------------------------------------------------
@@ -145,24 +156,25 @@ __global__ void SobelGlobal(const uint8_t *__restrict__ in,
 // слово-сетка накрывает весь тайл вместе с halo (колонка 0 — левый halo,
 // последнее слово — правый halo и padding), отображение tile[r][c] =
 // global(bx0+c-1, by0+r-1) то же, что у попиксельной загрузки. Шаг строки
-// TW+4 кратен 4, слово кладётся в shared одним STS.32; kWords = TW/4+1 —
-// нечётное, поворот строк по банкам без конфликтов. Вычислительная фаза не
-// меняется: выход побитово совпадает с попиксельной загрузкой, а загрузок на
-// поток примерно вчетверо меньше (замер: 5–16% быстрее на 2048²–4096²).
+// TW+4 кратен 4, слово кладётся в shared одним STS.32; слов на строку
+// words_per_row = TW/4+1 — нечётное, поворот строк по банкам без конфликтов.
+// Вычислительная фаза не меняется: выход побитово совпадает с попиксельной
+// загрузкой, а загрузок на поток примерно вчетверо меньше (замер: 5–16%
+// быстрее на 2048²–4096²).
 template <int TW, int TH>
 __global__ void SobelShared(const uint8_t *__restrict__ in,
                             uint8_t *__restrict__ out, int w, int h) {
-  constexpr int kRT = TH + 2;  // строки тайла с halo 1
-  constexpr int kWords = TW / 4 + 1;  // слов на строку: колонки 0..TW+1
-  constexpr int kStride = 4 * kWords;  // = TW + 4, кратно 4
-  __shared__ __align__(4) uint8_t tile[kRT][kStride];
+  constexpr int tile_rows = TH + 2;  // строки тайла с halo 1
+  constexpr int words_per_row = TW / 4 + 1;  // слов на строку: колонки 0..TW+1
+  constexpr int row_stride = 4 * words_per_row;  // = TW + 4, кратно 4
+  __shared__ __align__(4) uint8_t tile[tile_rows][row_stride];
   const int bx0 = blockIdx.x * TW;
   const int by0 = blockIdx.y * TH;
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
   const int nt = TW * TH;
-  for (int k = tid; k < kRT * kWords; k += nt) {
-    const int r = k / kWords;
-    const int c = 4 * (k % kWords);
+  for (int k = tid; k < tile_rows * words_per_row; k += nt) {
+    const int r = k / words_per_row;
+    const int c = 4 * (k % words_per_row);
     const uint32_t word = LoadWord4(in, w, h, bx0 + c - 1, by0 + r - 1);
     *reinterpret_cast<uint32_t *>(&tile[r][c]) = word;
   }
@@ -243,6 +255,36 @@ __global__ void SobelGlobal2(const uint8_t *__restrict__ in,
   }
 }
 
+// Вычислительная фаза метода 2: поток считает блок 2×2 выходов из тайла,
+// переиспользуя пиксели, прочитанные из shared соседними выходами.
+__device__ __forceinline__ void QuadFromTile(const uint8_t *tile,
+                                             int tile_stride, uint8_t *out,
+                                             int w, int h, int ox0, int oy0,
+                                             int sx, int sy) {
+  for (int cy = 0; cy < 2; ++cy) {
+    for (int cx = 0; cx < 2; ++cx) {
+      const int ox = ox0 + cx;
+      const int oy = oy0 + cy;
+      if (ox >= w || oy >= h) {
+        continue;
+      }
+      if (OnFrame(ox, oy, w, h)) {
+        out[oy * w + ox] = 0;
+        continue;
+      }
+      out[oy * w + ox] =
+          SobelFromWindow(TileAt(tile, tile_stride, sy + cy - 1, sx + cx - 1),
+                          TileAt(tile, tile_stride, sy + cy - 1, sx + cx),
+                          TileAt(tile, tile_stride, sy + cy - 1, sx + cx + 1),
+                          TileAt(tile, tile_stride, sy + cy, sx + cx - 1),
+                          TileAt(tile, tile_stride, sy + cy, sx + cx + 1),
+                          TileAt(tile, tile_stride, sy + cy + 1, sx + cx - 1),
+                          TileAt(tile, tile_stride, sy + cy + 1, sx + cx),
+                          TileAt(tile, tile_stride, sy + cy + 1, sx + cx + 1));
+    }
+  }
+}
+
 // Tiled: TW×TH выходов на блок (TW/2)×(TH/2) потоков, shared-тайл
 // (TH+4)×(TW+4) с halo ширины 2: поток считает выходы (2tx+cx, 2ty+cy),
 // cx,cy в {0,1}, и переиспользует прочитанные из shared пиксели соседними
@@ -256,51 +298,30 @@ __global__ void SobelGlobal2(const uint8_t *__restrict__ in,
 template <int TW, int TH>
 __global__ void SobelShared2(const uint8_t *__restrict__ in,
                              uint8_t *__restrict__ out, int w, int h) {
-  constexpr int kRT = TH + 4;       // строки тайла с halo 2
-  constexpr int kStride = TW + 16;  // шаг строки: кратен 4
-  constexpr int kWords = TW / 4;    // слов тела на строку
-  __shared__ __align__(4) uint8_t tile[kRT][kStride];
+  constexpr int tile_rows = TH + 4;    // строки тайла с halo 2
+  constexpr int row_stride = TW + 16;  // шаг строки: кратен 4
+  constexpr int body_words = TW / 4;   // слов тела на строку
+  __shared__ __align__(4) uint8_t tile[tile_rows][row_stride];
   const int bx0 = blockIdx.x * TW;
   const int by0 = blockIdx.y * TH;
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
   const int nt = (TW / 2) * (TH / 2);
-  for (int k = tid; k < kRT * kWords; k += nt) {
-    const int r = k / kWords;
-    const int c = 4 * (k % kWords);
+  for (int k = tid; k < tile_rows * body_words; k += nt) {
+    const int r = k / body_words;
+    const int c = 4 * (k % body_words);
     const uint32_t word = LoadWord4(in, w, h, bx0 + c - 2, by0 + r - 2);
     *reinterpret_cast<uint32_t *>(&tile[r][c]) = word;
   }
   // Гало-столбцы TW..TW+3 (global x = bx0+TW-2..bx0+TW+1) — попиксельно.
-  for (int k = tid; k < kRT * 4; k += nt) {
+  for (int k = tid; k < tile_rows * 4; k += nt) {
     const int r = k >> 2;
     const int c = TW + (k & 3);
     tile[r][c] =
         static_cast<uint8_t>(GrayAt(in, w, h, bx0 + c - 2, by0 + r - 2));
   }
   __syncthreads();
-
-  const int ox0 = bx0 + 2 * threadIdx.x;
-  const int oy0 = by0 + 2 * threadIdx.y;
-  const int sx = 2 * threadIdx.x + 2;
-  const int sy = 2 * threadIdx.y + 2;
-  for (int cy = 0; cy < 2; ++cy) {
-    for (int cx = 0; cx < 2; ++cx) {
-      const int ox = ox0 + cx;
-      const int oy = oy0 + cy;
-      if (ox >= w || oy >= h) {
-        continue;
-      }
-      if (ox == 0 || oy == 0 || ox == w - 1 || oy == h - 1) {
-        out[oy * w + ox] = 0;
-        continue;
-      }
-      out[oy * w + ox] = SobelFromWindow(
-          tile[sy + cy - 1][sx + cx - 1], tile[sy + cy - 1][sx + cx],
-          tile[sy + cy - 1][sx + cx + 1], tile[sy + cy][sx + cx - 1],
-          tile[sy + cy][sx + cx + 1], tile[sy + cy + 1][sx + cx - 1],
-          tile[sy + cy + 1][sx + cx], tile[sy + cy + 1][sx + cx + 1]);
-    }
-  }
+  QuadFromTile(&tile[0][0], row_stride, out, w, h, bx0 + 2 * threadIdx.x,
+               by0 + 2 * threadIdx.y, 2 * threadIdx.x + 2, 2 * threadIdx.y + 2);
 }
 
 // Запуск ядра global2: блок 32×16 потоков, каждый считает 2×2 выхода, т.е.
@@ -330,16 +351,16 @@ bool LaunchShared2(int w, int h, const uint8_t *d_in, uint8_t *d_out,
 
 // Число выходов на поток у вертикального скользящего окна; та же высота
 // используется в методе 4.
-constexpr int kRowsPerThread = 8;
+constexpr int rows_per_thread = 8;
 
-// Naive: kRowsPerThread выходов одного столбца на поток, окно (три строки по
+// Naive: rows_per_thread выходов одного столбца на поток, окно (три строки по
 // 3 пикселя) сдвигается вниз в регистрах; на шаг подгружается одна новая
 // нижняя строка. Соседние ланы читают соседние байты строки — чтения
 // коалесцированы. Финал — та же SobelFromWindow, что у global.
 __global__ void SobelGlobal3(const uint8_t *__restrict__ in,
                              uint8_t *__restrict__ out, int w, int h) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * kRowsPerThread;
+  const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * rows_per_thread;
   if (x >= w || y0 >= h) {
     return;
   }
@@ -349,7 +370,7 @@ __global__ void SobelGlobal3(const uint8_t *__restrict__ in,
   int ml = GrayAt(in, w, h, x - 1, y0);
   int mc = GrayAt(in, w, h, x, y0);
   int mr = GrayAt(in, w, h, x + 1, y0);
-  for (int i = 0; i < kRowsPerThread; ++i) {
+  for (int i = 0; i < rows_per_thread; ++i) {
     const int y = y0 + i;
     if (y >= h) {
       return;
@@ -371,50 +392,30 @@ __global__ void SobelGlobal3(const uint8_t *__restrict__ in,
   }
 }
 
-// Tiled: то же скользящее окно из shared-тайла 34×(8*kRowsPerThread+2) с
-// halo 1: блок 32×8 закрывает 32×64 выходов. Тело тайла грузится строками
-// (warp читает 32 байта одной строки), halo-столбцы — отдельным проходом.
-__global__ void __launch_bounds__(32 * 8)
-    SobelShared3(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
-                 int w, int h) {
-  constexpr int kTileRows = 8 * kRowsPerThread + 2;  // 66
-  __shared__ uint8_t tile[kTileRows][34];
-  const int x0 = blockIdx.x * 32;
-  const int y0 = blockIdx.y * 8 * kRowsPerThread;
-  for (int r = threadIdx.y; r < kTileRows; r += 8) {
-    tile[r][threadIdx.x + 1] =
-        static_cast<uint8_t>(GrayAt(in, w, h, x0 + threadIdx.x, y0 - 1 + r));
-  }
-  const int t = threadIdx.y * 32 + threadIdx.x;
-  if (t < 2 * kTileRows) {  // 132 ≤ 256: halo-столбцы за один проход
-    const int r = t % kTileRows;
-    const int c = t < kTileRows ? 0 : 33;
-    tile[r][c] = static_cast<uint8_t>(GrayAt(in, w, h, x0 - 1 + c, y0 - 1 + r));
-  }
-  __syncthreads();
-
-  const int x = x0 + threadIdx.x;
+// Вычислительная фаза метода 3: скользящее окно 3×3 из тайла; окно едет на
+// rows_per_thread строк вниз, на шаг подгружается одна новая нижняя строка.
+__device__ __forceinline__ void ColumnFromTile(const uint8_t *tile,
+                                               int tile_stride, uint8_t *out,
+                                               int w, int h, int x, int oy0,
+                                               int tx, int tr0) {
   if (x >= w) {
     return;
   }
-  const int tx = threadIdx.x + 1;
-  const int tr0 = threadIdx.y * kRowsPerThread + 1;
-  int tl = tile[tr0 - 1][tx - 1];
-  int tc = tile[tr0 - 1][tx];
-  int tr = tile[tr0 - 1][tx + 1];
-  int ml = tile[tr0][tx - 1];
-  int mc = tile[tr0][tx];
-  int mr = tile[tr0][tx + 1];
-  const int oy0 = y0 + threadIdx.y * kRowsPerThread;
-  for (int i = 0; i < kRowsPerThread; ++i) {
+  int tl = TileAt(tile, tile_stride, tr0 - 1, tx - 1);
+  int tc = TileAt(tile, tile_stride, tr0 - 1, tx);
+  int tr = TileAt(tile, tile_stride, tr0 - 1, tx + 1);
+  int ml = TileAt(tile, tile_stride, tr0, tx - 1);
+  int mc = TileAt(tile, tile_stride, tr0, tx);
+  int mr = TileAt(tile, tile_stride, tr0, tx + 1);
+  for (int i = 0; i < rows_per_thread; ++i) {
     const int y = oy0 + i;
     if (y >= h) {
       return;
     }
-    const int bl = tile[tr0 + i + 1][tx - 1];
-    const int bc = tile[tr0 + i + 1][tx];
-    const int br = tile[tr0 + i + 1][tx + 1];
-    if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+    const int bl = TileAt(tile, tile_stride, tr0 + i + 1, tx - 1);
+    const int bc = TileAt(tile, tile_stride, tr0 + i + 1, tx);
+    const int br = TileAt(tile, tile_stride, tr0 + i + 1, tx + 1);
+    if (OnFrame(x, y, w, h)) {
       out[y * w + x] = 0;
     } else {
       out[y * w + x] = SobelFromWindow(tl, tc, tr, ml, mr, bl, bc, br);
@@ -428,13 +429,40 @@ __global__ void __launch_bounds__(32 * 8)
   }
 }
 
-// Запуск global3/shared3: блок 32×8 закрывает 32×(8*kRowsPerThread)=32×64
+// Tiled: то же скользящее окно из shared-тайла 34×(8*rows_per_thread+2) с
+// halo 1: блок 32×8 закрывает 32×64 выходов. Тело тайла грузится строками
+// (warp читает 32 байта одной строки), halo-столбцы — отдельным проходом.
+__global__ void __launch_bounds__(32 * 8)
+    SobelShared3(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
+                 int w, int h) {
+  constexpr int tile_cols = 34;
+  constexpr int tile_rows = 8 * rows_per_thread + 2;  // 66
+  __shared__ uint8_t tile[tile_rows][tile_cols];
+  const int x0 = blockIdx.x * 32;
+  const int y0 = blockIdx.y * 8 * rows_per_thread;
+  for (int r = threadIdx.y; r < tile_rows; r += 8) {
+    tile[r][threadIdx.x + 1] =
+        static_cast<uint8_t>(GrayAt(in, w, h, x0 + threadIdx.x, y0 - 1 + r));
+  }
+  const int t = threadIdx.y * 32 + threadIdx.x;
+  if (t < 2 * tile_rows) {  // 132 ≤ 256: halo-столбцы за один проход
+    const int r = t % tile_rows;
+    const int c = t < tile_rows ? 0 : tile_cols - 1;
+    tile[r][c] = static_cast<uint8_t>(GrayAt(in, w, h, x0 - 1 + c, y0 - 1 + r));
+  }
+  __syncthreads();
+  ColumnFromTile(&tile[0][0], tile_cols, out, w, h, x0 + threadIdx.x,
+                 y0 + threadIdx.y * rows_per_thread, threadIdx.x + 1,
+                 threadIdx.y * rows_per_thread + 1);
+}
+
+// Запуск global3/shared3: блок 32×8 закрывает 32×(8*rows_per_thread)=32×64
 // выходов (вертикальное скользящее окно).
 bool LaunchGlobal3(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 31) / 32,
-                  (h + 8 * kRowsPerThread - 1) / (8 * kRowsPerThread));
+                  (h + 8 * rows_per_thread - 1) / (8 * rows_per_thread));
   SobelGlobal3<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
@@ -443,30 +471,49 @@ bool LaunchShared3(int w, int h, const uint8_t *d_in, uint8_t *d_out,
                    cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((w + 31) / 32,
-                  (h + 8 * kRowsPerThread - 1) / (8 * kRowsPerThread));
+                  (h + 8 * rows_per_thread - 1) / (8 * rows_per_thread));
   SobelShared3<<<grid, block, 0, stream>>>(d_in, d_out, w, h);
   return cudaGetLastError() == cudaSuccess;
 }
 
 // -----------------------------------------------------------------------------
-// Метод 4: скользящее окно ширины 2 и высотой kRowsPerThread
+// Метод 4: скользящее окно ширины 2 и высотой rows_per_thread
 // -----------------------------------------------------------------------------
+
+// Запись двух колонок одной строки в скользящем окне метода 4: рамка — ноль,
+// иначе модуль градиента из столбцовых Gx, Gy.
+__device__ __forceinline__ void WriteRowPair(uint8_t *out, int w, int h, int x0,
+                                             int y, int gx0, int gy0, int gx1,
+                                             int gy1) {
+  for (int cx = 0; cx < 2; ++cx) {
+    const int ox = x0 + cx;
+    if (ox >= w) {
+      break;
+    }
+    if (OnFrame(ox, y, w, h)) {
+      out[y * w + ox] = 0;
+    } else {
+      out[y * w + ox] =
+          cx == 0 ? SobelFromGrads(gx0, gy0) : SobelFromGrads(gx1, gy1);
+    }
+  }
+}
 
 // Naive: гибрид метода 3 и квадратного ядра метода 2 — вертикальное
 // скольжение + 2 колонки на поток. Поток считает 16 выходов (2 колонки ×
-// kRowsPerThread строк); окно — полоса 3 строки × 4 колонки (x0-1..x0+2),
+// rows_per_thread строк); окно — полоса 3 строки × 4 колонки (x0-1..x0+2),
 // едет вниз: на шаг подгружаются 4 пикселя новой нижней строки (соседние
 // ланы читают смежные байты одной строки), остальное — из регистров. Собель
 // в столбцовой форме: C(j)=top(j)+2*mid(j)+bot(j),
 // Gx=C(x+1)-C(x-1), Gy=(bot(x-1)+2bot(x)+bot(x+1))-(top(x-1)+2top(x)+top(x+1))
 // — побитово совпадает с SobelFromWindow (тот же sqrtf с +0.5 и clamp 255).
 // Чтений на выход: (8 + 8*4)/16 = 2.5 (global3 — 30/8 = 3.75, global2 — 25/4
-// = 6.25). Записи: поток пишет два столбца по kRowsPerThread строк — на шаге
+// = 6.25). Записи: поток пишет два столбца по rows_per_thread строк — на шаге
 // строки warp пишет 64 смежных байта.
 __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
                              uint8_t *__restrict__ out, int w, int h) {
   const int x0 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
-  const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * kRowsPerThread;
+  const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * rows_per_thread;
   if (x0 >= w || y0 >= h) {
     return;
   }
@@ -478,7 +525,7 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
   int m1 = GrayAt(in, w, h, x0, y0);
   int m2 = GrayAt(in, w, h, x0 + 1, y0);
   int m3 = GrayAt(in, w, h, x0 + 2, y0);
-  for (int i = 0; i < kRowsPerThread; ++i) {
+  for (int i = 0; i < rows_per_thread; ++i) {
     const int y = y0 + i;
     if (y >= h) {
       return;
@@ -491,18 +538,49 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
     const int gx1 = (t3 + 2 * m3 + b3) - (t1 + 2 * m1 + b1);
     const int gy0 = (b0 + 2 * b1 + b2) - (t0 + 2 * t1 + t2);
     const int gy1 = (b1 + 2 * b2 + b3) - (t1 + 2 * t2 + t3);
-    for (int cx = 0; cx < 2; ++cx) {
-      const int ox = x0 + cx;
-      if (ox >= w) {
-        break;
-      }
-      if (ox == 0 || ox == w - 1 || y == 0 || y == h - 1) {
-        out[y * w + ox] = 0;
-      } else {
-        out[y * w + ox] =
-            cx == 0 ? SobelFromGrads(gx0, gy0) : SobelFromGrads(gx1, gy1);
-      }
+    WriteRowPair(out, w, h, x0, y, gx0, gy0, gx1, gy1);
+    t0 = m0;
+    t1 = m1;
+    t2 = m2;
+    t3 = m3;
+    m0 = b0;
+    m1 = b1;
+    m2 = b2;
+    m3 = b3;
+  }
+}
+
+// Вычислительная фаза метода 4: вертикальный сдвиг окна 2×8 из тайла; на шаг
+// подгружается одна новая нижняя строка из 4 пикселей тайла.
+__device__ __forceinline__ void PairFromTile(const uint8_t *tile,
+                                             int tile_stride, uint8_t *out,
+                                             int w, int h, int x0, int y0,
+                                             int c, int tr) {
+  if (x0 >= w || y0 >= h) {
+    return;
+  }
+  int t0 = TileAt(tile, tile_stride, tr, c);
+  int t1 = TileAt(tile, tile_stride, tr, c + 1);
+  int t2 = TileAt(tile, tile_stride, tr, c + 2);
+  int t3 = TileAt(tile, tile_stride, tr, c + 3);
+  int m0 = TileAt(tile, tile_stride, tr + 1, c);
+  int m1 = TileAt(tile, tile_stride, tr + 1, c + 1);
+  int m2 = TileAt(tile, tile_stride, tr + 1, c + 2);
+  int m3 = TileAt(tile, tile_stride, tr + 1, c + 3);
+  for (int i = 0; i < rows_per_thread; ++i) {
+    const int y = y0 + i;
+    if (y >= h) {
+      return;
     }
+    const int b0 = TileAt(tile, tile_stride, tr + i + 2, c);
+    const int b1 = TileAt(tile, tile_stride, tr + i + 2, c + 1);
+    const int b2 = TileAt(tile, tile_stride, tr + i + 2, c + 2);
+    const int b3 = TileAt(tile, tile_stride, tr + i + 2, c + 3);
+    const int gx0 = (t2 + 2 * m2 + b2) - (t0 + 2 * m0 + b0);
+    const int gx1 = (t3 + 2 * m3 + b3) - (t1 + 2 * m1 + b1);
+    const int gy0 = (b0 + 2 * b1 + b2) - (t0 + 2 * t1 + t2);
+    const int gy1 = (b1 + 2 * b2 + b3) - (t1 + 2 * t2 + t3);
+    WriteRowPair(out, w, h, x0, y, gx0, gy0, gx1, gy1);
     t0 = m0;
     t1 = m1;
     t2 = m2;
@@ -522,76 +600,29 @@ __global__ void SobelGlobal4(const uint8_t *__restrict__ in,
 __global__ void __launch_bounds__(32 * 8)
     SobelShared4(const uint8_t *__restrict__ in, uint8_t *__restrict__ out,
                  int w, int h) {
-  constexpr int kCols = 64;  // выходов колонок на блок
-  constexpr int kTile = kCols + 2;  // 66 = строка тайла
-  constexpr int kTileRows = 8 * kRowsPerThread + 2;  // 66 строк тайла
-  __shared__ uint8_t tile[kTileRows][kTile];
-  const int bx0 = blockIdx.x * kCols;
-  const int by0 = blockIdx.y * 8 * kRowsPerThread;
-  for (int r = threadIdx.y; r < kTileRows; r += 8) {
+  constexpr int block_cols = 64;  // выходов колонок на блок
+  constexpr int tile_cols = block_cols + 2;  // 66 = строка тайла
+  constexpr int tile_rows = 8 * rows_per_thread + 2;  // 66 строк тайла
+  __shared__ uint8_t tile[tile_rows][tile_cols];
+  const int bx0 = blockIdx.x * block_cols;
+  const int by0 = blockIdx.y * 8 * rows_per_thread;
+  for (int r = threadIdx.y; r < tile_rows; r += 8) {
     tile[r][threadIdx.x + 1] =
         static_cast<uint8_t>(GrayAt(in, w, h, bx0 + threadIdx.x, by0 - 1 + r));
     tile[r][threadIdx.x + 33] = static_cast<uint8_t>(
         GrayAt(in, w, h, bx0 + 32 + threadIdx.x, by0 - 1 + r));
   }
   const int t = threadIdx.y * 32 + threadIdx.x;
-  if (t < 2 * kTileRows) {  // 132 ≤ 256: halo-столбцы за один проход
-    const int r = t % kTileRows;
-    const int c = t < kTileRows ? 0 : kTile - 1;
+  if (t < 2 * tile_rows) {  // 132 ≤ 256: halo-столбцы за один проход
+    const int r = t % tile_rows;
+    const int c = t < tile_rows ? 0 : tile_cols - 1;
     tile[r][c] =
         static_cast<uint8_t>(GrayAt(in, w, h, bx0 - 1 + c, by0 - 1 + r));
   }
   __syncthreads();
-
-  const int x0 = bx0 + threadIdx.x * 2;
-  const int y0 = by0 + threadIdx.y * kRowsPerThread;
-  if (x0 >= w || y0 >= h) {
-    return;
-  }
-  const int c = threadIdx.x * 2;  // столбец тайла для x0-1
-  const int tr = threadIdx.y * kRowsPerThread;  // строка тайла для y0-1
-  int t0 = tile[tr][c];
-  int t1 = tile[tr][c + 1];
-  int t2 = tile[tr][c + 2];
-  int t3 = tile[tr][c + 3];
-  int m0 = tile[tr + 1][c];
-  int m1 = tile[tr + 1][c + 1];
-  int m2 = tile[tr + 1][c + 2];
-  int m3 = tile[tr + 1][c + 3];
-  for (int i = 0; i < kRowsPerThread; ++i) {
-    const int y = y0 + i;
-    if (y >= h) {
-      return;
-    }
-    const int b0 = tile[tr + i + 2][c];
-    const int b1 = tile[tr + i + 2][c + 1];
-    const int b2 = tile[tr + i + 2][c + 2];
-    const int b3 = tile[tr + i + 2][c + 3];
-    const int gx0 = (t2 + 2 * m2 + b2) - (t0 + 2 * m0 + b0);
-    const int gx1 = (t3 + 2 * m3 + b3) - (t1 + 2 * m1 + b1);
-    const int gy0 = (b0 + 2 * b1 + b2) - (t0 + 2 * t1 + t2);
-    const int gy1 = (b1 + 2 * b2 + b3) - (t1 + 2 * t2 + t3);
-    for (int cx = 0; cx < 2; ++cx) {
-      const int ox = x0 + cx;
-      if (ox >= w) {
-        break;
-      }
-      if (ox == 0 || ox == w - 1 || y == 0 || y == h - 1) {
-        out[y * w + ox] = 0;
-      } else {
-        out[y * w + ox] =
-            cx == 0 ? SobelFromGrads(gx0, gy0) : SobelFromGrads(gx1, gy1);
-      }
-    }
-    t0 = m0;
-    t1 = m1;
-    t2 = m2;
-    t3 = m3;
-    m0 = b0;
-    m1 = b1;
-    m2 = b2;
-    m3 = b3;
-  }
+  PairFromTile(&tile[0][0], tile_cols, out, w, h, bx0 + threadIdx.x * 2,
+               by0 + threadIdx.y * rows_per_thread, threadIdx.x * 2,
+               threadIdx.y * rows_per_thread);
 }
 
 // Запуск global4/shared4: блок 32×8 закрывает 64×64 выходов (2 колонки ×
@@ -640,20 +671,9 @@ constexpr TileEntry shared2_entries[] = {
     {128, 16, &LaunchShared2<128, 16>},
 };
 
-}  // namespace
-
-bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h,
-                 const uint8_t *d_in, uint8_t *d_out, cudaStream_t stream) {
-  if (w <= 0 || h <= 0) {
-    return false;
-  }
-  const size_t n = static_cast<size_t>(w) * h;
-  if (w < 3 || h < 3) {
-    // Вся карта границ нулевая: рамка покрывает изображение целиком.
-    return cudaMemsetAsync(d_out, 0, n, stream) == cudaSuccess;
-  }
-
-  const std::string_view name(mode == nullptr ? "global" : mode);
+// Режимы без выбора конфигурации тайла: global*, shared3, shared4.
+bool LaunchSimpleMode(std::string_view name, int w, int h, const uint8_t *d_in,
+                      uint8_t *d_out, cudaStream_t stream) {
   if (name == "global") {
     return LaunchGlobal(w, h, d_in, d_out, stream);
   }
@@ -672,21 +692,52 @@ bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h,
   if (name == "shared4") {
     return LaunchShared4(w, h, d_in, d_out, stream);
   }
-  if (name == "shared") {
-    for (const TileEntry &entry : shared_entries) {
-      if (entry.w == tile_w && entry.h == tile_h) {
-        return entry.fn(w, h, d_in, d_out, stream);
-      }
+  return false;
+}
+
+// Поиск запуска по форме тайла в таблице инстанцированных конфигураций.
+template <int N>
+bool LaunchFromEntries(const TileEntry (&entries)[N], int tile_w, int tile_h,
+                       int w, int h, const uint8_t *d_in, uint8_t *d_out,
+                       cudaStream_t stream) {
+  for (int i = 0; i < N; ++i) {
+    if (entries[i].w == tile_w && entries[i].h == tile_h) {
+      return entries[i].fn(w, h, d_in, d_out, stream);
     }
-    return false;
-  }
-  if (name == "shared2") {
-    for (const TileEntry &entry : shared2_entries) {
-      if (entry.w == tile_w && entry.h == tile_h) {
-        return entry.fn(w, h, d_in, d_out, stream);
-      }
-    }
-    return false;
   }
   return false;
+}
+
+// Режимы с выбором инстанцированной конфигурации тайла: shared, shared2.
+bool LaunchTiledMode(std::string_view name, int tile_w, int tile_h, int w,
+                     int h, const uint8_t *d_in, uint8_t *d_out,
+                     cudaStream_t stream) {
+  if (name == "shared") {
+    return LaunchFromEntries(shared_entries, tile_w, tile_h, w, h, d_in, d_out,
+                             stream);
+  }
+  if (name == "shared2") {
+    return LaunchFromEntries(shared2_entries, tile_w, tile_h, w, h, d_in, d_out,
+                             stream);
+  }
+  return false;
+}
+
+}  // namespace
+
+bool LaunchSobel(const char *mode, int tile_w, int tile_h, int w, int h,
+                 const uint8_t *d_in, uint8_t *d_out, cudaStream_t stream) {
+  if (w <= 0 || h <= 0) {
+    return false;
+  }
+  const size_t n = static_cast<size_t>(w) * h;
+  if (w < 3 || h < 3) {
+    // Вся карта границ нулевая: рамка покрывает изображение целиком.
+    return cudaMemsetAsync(d_out, 0, n, stream) == cudaSuccess;
+  }
+  const std::string_view name(mode == nullptr ? "global" : mode);
+  if (name == "shared" || name == "shared2") {
+    return LaunchTiledMode(name, tile_w, tile_h, w, h, d_in, d_out, stream);
+  }
+  return LaunchSimpleMode(name, w, h, d_in, d_out, stream);
 }
