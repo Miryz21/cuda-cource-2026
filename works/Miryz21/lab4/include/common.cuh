@@ -1,7 +1,7 @@
 // Lab 4: CUDA-утилиты общего назначения — проверка ошибок и RAII-буферы.
 
-#ifndef LAB4_COMMON_H_
-#define LAB4_COMMON_H_
+#ifndef LAB4_COMMON_CUH_
+#define LAB4_COMMON_CUH_
 
 #include <cuda_runtime.h>
 
@@ -64,4 +64,4 @@ class DeviceBuffer {
   float *ptr_ = nullptr;
 };
 
-#endif  // LAB4_COMMON_H_
+#endif  // LAB4_COMMON_CUH_

@@ -2,12 +2,12 @@
 // Train читает пары 'x y' (по одной на строку), eval — только x.
 // Батчи — смещения в device-массивах; последний батч может быть укорочен.
 
-#ifndef LAB4_DATA_H_
-#define LAB4_DATA_H_
+#ifndef LAB4_DATA_CUH_
+#define LAB4_DATA_CUH_
 
 #include <string>
 
-#include "common.h"
+#include "common.cuh"
 
 // Датасет точек на GPU: x — входы, y — метки (в eval-режиме пуст).
 struct Dataset {
@@ -38,4 +38,4 @@ bool LoadTrainDataset(const std::string &path, Dataset &out);
 // False при ошибке чтения/разбора или пустом файле — ошибка входа (код 2).
 bool LoadEvalDataset(const std::string &path, Dataset &out);
 
-#endif  // LAB4_DATA_H_
+#endif  // LAB4_DATA_CUH_
