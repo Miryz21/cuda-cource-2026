@@ -18,8 +18,18 @@ if(NOT CUDNN_INCLUDE_DIR OR NOT CUDNN_LIBRARY)
   message(FATAL_ERROR "cuDNN не найден: укажите -DCUDNN_ROOT=<префикс>")
 endif()
 
-add_executable(submission src/main.cu src/data.cu src/layernorm.cu src/softmax_ce.cu src/compact.cu
-                          src/net.cu)
+add_executable(
+  submission
+  src/main.cu
+  src/data.cu
+  src/layernorm.cu
+  src/softmax_ce.cu
+  src/compact.cu
+  src/net.cu
+  src/checkpoint.cu
+  src/prepare.cu
+  src/train.cu
+  src/eval.cu)
 target_include_directories(submission PRIVATE include ${CUDNN_INCLUDE_DIR})
 target_link_libraries(submission PRIVATE CUDA::cudart CUDA::cublas ${CUDNN_LIBRARY})
 set_target_properties(

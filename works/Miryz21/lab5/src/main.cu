@@ -17,6 +17,8 @@
 
 #include "config.h"
 #include "data.cuh"
+#include "eval.cuh"
+#include "train.cuh"
 
 namespace {
 
@@ -185,22 +187,17 @@ bool CheckOutputConflicts(const Options &opt) {
   return true;
 }
 
-// Обучение: загрузка датасета, затем цикл обучения (фазы 3-4). Каркас:
-// проверка входа и сообщение; веса пока не пишутся.
+// Обучение: диспетч в train.cu (цикл эпох, чекпоинт в --output).
 int RunTrain(const Options &opt) {
-  Dataset ds;
-  if (LoadCifarDataset(opt.input, &ds) != 0) {
-    std::cerr << "не удалось загрузить обучающий датасет: " << opt.input
-              << "\n";
-    return 2;
-  }
-  std::cout << "Обучение: " << ds.count << " примеров\n";
-  std::cerr << "обучение пока не реализовано (каркас)\n";
-  return 1;
+  TrainRequest req;
+  req.input = opt.input;
+  req.output = opt.output;
+  req.config = opt.config;
+  return RunTraining(req);
 }
 
-// Чекпоинт: присутствие и непустота (полная проверка формата — с весами,
-// фаза 4). Код: 0 — ок, 2 — отсутствует или пуст.
+// Чекпоинт: присутствие и непустота (полная проверка формата — ReadCheckpoint).
+// Код: 0 — ок, 2 — отсутствует или пуст.
 int CheckCheckpoint(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
@@ -210,22 +207,21 @@ int CheckCheckpoint(const std::string &path) {
   return in.tellg() == 0 ? 2 : 0;
 }
 
-// Eval: чтение входа, чекпоинт из его каталога, предсказания в --output.
-// Веса не меняются.
-int RunEval(const Options &opt) {
-  Dataset ds;
-  if (LoadCifarDataset(opt.input, &ds) != 0) {
-    std::cerr << "не удалось загрузить eval-датасет: " << opt.input << "\n";
-    return 2;
-  }
+// Eval: предсказания в --output, список ошибок (если запрошен); веса не
+// меняются. Диспетч в eval.cu.
+int RunEvalMode(const Options &opt) {
   const std::string ckpt = CheckpointPath(opt.input);
   const int checked = CheckCheckpoint(ckpt);
   if (checked != 0) {
     std::cerr << "чекпоинт отсутствует или пуст: " << ckpt << "\n";
     return checked;
   }
-  std::cerr << "eval пока не реализован (каркас)\n";
-  return 1;
+  EvalRequest req;
+  req.input = opt.input;
+  req.output = opt.output;
+  req.errors_out = opt.errors_out;
+  req.checkpoint = ckpt;
+  return RunEval(req);
 }
 
 }  // namespace
@@ -248,5 +244,5 @@ int main(int argc, char **argv) {
   if (opt.mode == "train") {
     return RunTrain(opt);
   }
-  return RunEval(opt);
+  return RunEvalMode(opt);
 }

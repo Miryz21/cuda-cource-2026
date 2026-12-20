@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Сборка и запуск численных тестов lab5: test_ops (LayerNorm и softmax/CE
 # против конечных разностей), test_compact (exclusive scan/scatter против
-# thrust) и test_net (forward/backward сети, DUMP для torch-сверки).
+# thrust), test_prepare (выборка, нормализация, crop+flip против CPU-эталона)
+# и test_net (forward/backward сети, DUMP для torch-сверки).
 # cuDNN для test_net: переменная окружения CUDNN_ROOT — префикс с include/
 # и lib/ внутри; если не задана, используются системные пути.
 set -euo pipefail
@@ -23,10 +24,12 @@ fi
 mkdir -p build
 "$NVCC" "${FLAGS[@]}" tests/test_ops.cu src/layernorm.cu src/softmax_ce.cu -o build/test_ops
 "$NVCC" "${FLAGS[@]}" tests/test_compact.cu src/compact.cu -o build/test_compact
+"$NVCC" "${FLAGS[@]}" tests/test_prepare.cu src/prepare.cu -o build/test_prepare
 "$NVCC" "${FLAGS[@]}" tests/test_net.cu src/net.cu src/layernorm.cu \
   src/softmax_ce.cu -o build/test_net -lcudnn -lcublas
 export LD_LIBRARY_PATH="${LD_PATH:+$LD_PATH:}${LD_LIBRARY_PATH:-}"
 ./build/test_compact
 ./build/test_ops
+./build/test_prepare
 ./build/test_net > /dev/null
 echo "test_net: DUMP собран"

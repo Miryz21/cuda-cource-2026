@@ -384,6 +384,14 @@ int ResizeNetwork(Network *net, std::size_t batch) {
   return 0;
 }
 
+std::size_t NetworkParamCount() {
+  return param_total;
+}
+
+int EnsureBatchSize(Network &net, std::size_t batch) {
+  return net.batch == batch ? 0 : ResizeNetwork(&net, batch);
+}
+
 std::vector<float> CopyParamsToHost(const Network &net) {
   std::vector<float> params(param_total);
   CUDA_CHECK_R(cudaMemcpy(params.data(), net.params.Get(),

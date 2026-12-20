@@ -25,7 +25,8 @@ check() {
 }
 
 # Фикстуры бинарного формата: валидная, пустая, усечённая, с метками вне
-# диапазона; каталог withckpt — вход плюс фиктивный чекпоинт.
+# диапазона; каталог withckpt — вход (настоящий чекпоинт создаст train ниже),
+# badckpt — вход плюс заведомо испорченный чекпоинт.
 python3 - "$TMP" <<'EOF'
 import os
 import sys
@@ -50,14 +51,22 @@ with open(os.path.join(tmp, "badcoarse.bin"), "wb") as f:
 os.mkdir(os.path.join(tmp, "withckpt"))
 with open(os.path.join(tmp, "withckpt", "data.bin"), "wb") as f:
     f.write(record(1, 2))
-with open(os.path.join(tmp, "withckpt", "model.ckpt"), "wb") as f:
-    f.write(bytes(16))
+os.mkdir(os.path.join(tmp, "badckpt"))
+with open(os.path.join(tmp, "badckpt", "data.bin"), "wb") as f:
+    f.write(record(1, 2))
+with open(os.path.join(tmp, "badckpt", "model.ckpt"), "wb") as f:
+    f.write(b"not a checkpoint")
 EOF
 
 run() {
   "$BIN" "$@" > /dev/null 2>&1
   echo $?
 }
+
+# Настоящий чекпоинт для каталога withckpt (обучение на одном примере).
+check "train одного примера 0" 0 \
+  "$(run --mode train --input "$TMP/withckpt/data.bin" \
+     --output "$TMP/withckpt/model.ckpt")"
 
 check "help возвращает 0" 0 "$(run --help)"
 check "без аргументов 2" 2 "$(run)"
@@ -83,24 +92,14 @@ check "errors-out=output 1" 1 \
 ln -sf "$TMP/good.bin" "$TMP/link.bin"
 check "output через ссылку 1" 1 "$(run --input "$TMP/good.bin" --output "$TMP/link.bin")"
 check "eval без чекпоинта 2" 2 "$(run --input "$TMP/good.bin" --output "$TMP/p.txt")"
+check "битый чекпоинт 2" 2 \
+  "$(run --input "$TMP/badckpt/data.bin" --output "$TMP/p.txt")"
 
-# Валидные входы каркас принимает (код не 2); после реализации станет 0.
-rc=$(run --input "$TMP/withckpt/data.bin" --output "$TMP/p.txt")
-if [[ $rc != 2 ]]; then
-  pass=$((pass + 1))
-  echo "PASS: валидный eval принят (код $rc)"
-else
-  fail=$((fail + 1))
-  echo "FAIL: валидный eval принят"
-fi
-rc=$(run --mode train --input "$TMP/good.bin" --output "$TMP/o.ckpt")
-if [[ $rc != 2 ]]; then
-  pass=$((pass + 1))
-  echo "PASS: валидный train принят (код $rc)"
-else
-  fail=$((fail + 1))
-  echo "FAIL: валидный train принят"
-fi
+# Валидные вызовы после реализации: обучение и предсказания проходят (код 0).
+check "валидный eval 0" 0 \
+  "$(run --input "$TMP/withckpt/data.bin" --output "$TMP/p.txt")"
+check "валидный train 0" 0 \
+  "$(run --mode train --input "$TMP/good.bin" --output "$TMP/o.ckpt")"
 
 echo "тесты: $pass пройдено, $fail провалено"
 [[ $fail -eq 0 ]]

@@ -94,6 +94,13 @@ void DestroyNetwork(Network *net);
 // Код: 0 — успех, 1 — ошибка.
 int ResizeNetwork(Network *net, std::size_t batch);
 
+// Пересоздаёт буферы и дескрипторы, только если batch отличается текущего.
+// Код: 0 — успех, 1 — ошибка.
+int EnsureBatchSize(Network &net, std::size_t batch);
+
+// Число параметров сети (размер буфера params).
+std::size_t NetworkParamCount();
+
 // Записывает веса на хост (для чекпоинта и инициализации).
 std::vector<float> CopyParamsToHost(const Network &net);
 
