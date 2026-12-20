@@ -118,6 +118,17 @@ void DownloadPred(const Network &net, std::vector<float> &out, int n) {
                              cudaMemcpyDeviceToHost));
 }
 
+// Машинно-читаемый дамп сценария для внешнего эталона
+// (tests/test_torch_ref.py): «DUMP <tag> v0 v1 ...». Формат %.9e — 9
+// значащих цифр достаточно для точного round-trip float32.
+void Dump(const char *tag, const std::vector<float> &v) {
+  std::printf("DUMP %s", tag);
+  for (float f : v) {
+    std::printf(" %.9e", f);
+  }
+  std::printf("\n");
+}
+
 }  // namespace
 
 int main() {
@@ -243,6 +254,17 @@ int main() {
   if (!(new_loss < gpu_loss)) {
     ++failures;
   }
+
+  // Дамп сценария для torch-эталона (lab4.md, строка 27): входы, начальные
+  // веса, pred полного батча (тест 1), loss, градиенты, веса после шага.
+  Dump("x", xs);
+  Dump("y", ys);
+  Dump("params", params);
+  Dump("pred", pred_before);
+  Dump("loss", {gpu_loss});
+  Dump("grads", grads);
+  Dump("params_after", new_params);
+  Dump("lr", {kLr});
 
   std::printf(failures == 0 ? "\nВСЕ ТЕСТЫ PASSED\n" : "\nЕСТЬ FAIL: %d\n",
               failures);
