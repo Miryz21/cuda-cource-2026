@@ -125,31 +125,39 @@ void DumpLabels(const char *tag, const std::vector<int> &labels) {
   std::printf("\n");
 }
 
-}  // namespace
+// Результаты LayerNorm: входы, выходы forward и градиенты — нужны для DUMP.
+struct LayerNormResult {
+  std::vector<float> x, gamma, beta, dy;
+  std::vector<float> y, dx, dgamma, dbeta;
+};
 
-int main() {
-  std::mt19937 gen(42);
+// Forward/backward LayerNorm и проверка градиентов конечными разностями.
+// Код: 0 — успех, 1 — ошибка CUDA.
+int TestLayerNorm(std::mt19937 &gen, LayerNormResult *out) {
   std::normal_distribution<float> noise(0.0f, 1.0f);
   const std::size_t batch = 4;
   const std::size_t n = 16;
-  std::vector<float> x(batch * n), gamma(n), beta(n), dy(batch * n);
-  for (float &value : x) {
+  out->x.assign(batch * n, 0.0f);
+  out->gamma.assign(n, 0.0f);
+  out->beta.assign(n, 0.0f);
+  out->dy.assign(batch * n, 0.0f);
+  for (float &value : out->x) {
     value = noise(gen);
   }
-  for (float &value : gamma) {
+  for (float &value : out->gamma) {
     value = noise(gen);
   }
-  for (float &value : beta) {
+  for (float &value : out->beta) {
     value = noise(gen);
   }
-  for (float &value : dy) {
+  for (float &value : out->dy) {
     value = noise(gen);
   }
 
-  const DeviceBuffer<float> d_x = ToDevice(x);
-  const DeviceBuffer<float> d_gamma = ToDevice(gamma);
-  const DeviceBuffer<float> d_beta = ToDevice(beta);
-  const DeviceBuffer<float> d_dy = ToDevice(dy);
+  const DeviceBuffer<float> d_x = ToDevice(out->x);
+  const DeviceBuffer<float> d_gamma = ToDevice(out->gamma);
+  const DeviceBuffer<float> d_beta = ToDevice(out->beta);
+  const DeviceBuffer<float> d_dy = ToDevice(out->dy);
   DeviceBuffer<float> d_y(batch * n), d_mean(batch), d_rstd(batch);
   DeviceBuffer<float> d_dx(batch * n), d_dgamma(n), d_dbeta(n);
   if (LayerNormForward(d_x.Get(), d_gamma.Get(), d_beta.Get(), batch, n, eps,
@@ -160,32 +168,50 @@ int main() {
     std::printf("FAIL: ошибки CUDA в LayerNorm\n");
     return 1;
   }
-  const std::vector<float> y = ToHost(d_y, batch * n);
-  const std::vector<float> dx = ToHost(d_dx, batch * n);
-  const std::vector<float> dgamma = ToHost(d_dgamma, n);
-  const std::vector<float> dbeta = ToHost(d_dbeta, n);
+  out->y = ToHost(d_y, batch * n);
+  out->dx = ToHost(d_dx, batch * n);
+  out->dgamma = ToHost(d_dgamma, n);
+  out->dbeta = ToHost(d_dbeta, n);
 
-  CheckGradient("dx", dx, x, [&](const std::vector<float> &values) {
-    return RowSumProduct(LayerNormHost(values, gamma, beta, batch, n), dy);
+  CheckGradient("dx", out->dx, out->x, [&](const std::vector<float> &values) {
+    return RowSumProduct(LayerNormHost(values, out->gamma, out->beta, batch, n),
+                         out->dy);
   });
-  CheckGradient("dgamma", dgamma, gamma, [&](const std::vector<float> &values) {
-    return RowSumProduct(LayerNormHost(x, values, beta, batch, n), dy);
-  });
-  CheckGradient("dbeta", dbeta, beta, [&](const std::vector<float> &values) {
-    return RowSumProduct(LayerNormHost(x, gamma, values, batch, n), dy);
-  });
+  CheckGradient(
+      "dgamma", out->dgamma, out->gamma, [&](const std::vector<float> &values) {
+        return RowSumProduct(LayerNormHost(out->x, values, out->beta, batch, n),
+                             out->dy);
+      });
+  CheckGradient(
+      "dbeta", out->dbeta, out->beta, [&](const std::vector<float> &values) {
+        return RowSumProduct(
+            LayerNormHost(out->x, out->gamma, values, batch, n), out->dy);
+      });
+  return 0;
+}
 
+// Результаты softmax/CE: вход, построчные лоссы и градиент по логитам.
+struct CeResult {
+  std::vector<float> logits, row_loss, dlogits;
+  std::vector<int> labels;
+};
+
+// Forward/backward softmax/CE и проверка градиента конечными разностями.
+// Код: 0 — успех, 1 — ошибка CUDA.
+int TestSoftmaxCe(std::mt19937 &gen, CeResult *out) {
+  std::normal_distribution<float> noise(0.0f, 1.0f);
+  const std::size_t batch = 4;
   const std::size_t classes = 10;
-  std::vector<float> logits(batch * classes);
-  std::vector<int> labels(batch);
-  for (float &value : logits) {
+  out->logits.assign(batch * classes, 0.0f);
+  out->labels.assign(batch, 0);
+  for (float &value : out->logits) {
     value = noise(gen);
   }
-  for (int &label : labels) {
+  for (int &label : out->labels) {
     label = gen() % classes;
   }
-  const DeviceBuffer<float> d_logits = ToDevice(logits);
-  const DeviceBuffer<int> d_labels = ToDevice(labels);
+  const DeviceBuffer<float> d_logits = ToDevice(out->logits);
+  const DeviceBuffer<int> d_labels = ToDevice(out->labels);
   DeviceBuffer<float> d_row_loss(batch), d_dlogits(batch * classes);
   if (SoftmaxCrossEntropyForward(d_logits.Get(), d_labels.Get(), batch, classes,
                                  d_row_loss.Get()) != 0 ||
@@ -194,27 +220,42 @@ int main() {
     std::printf("FAIL: ошибки CUDA в softmax/cross-entropy\n");
     return 1;
   }
-  const std::vector<float> row_loss = ToHost(d_row_loss, batch);
-  const std::vector<float> dlogits = ToHost(d_dlogits, batch * classes);
+  out->row_loss = ToHost(d_row_loss, batch);
+  out->dlogits = ToHost(d_dlogits, batch * classes);
   const std::vector<float> ones(batch, 1.0f / batch);
-  CheckGradient("dlogits", dlogits, logits,
+  CheckGradient("dlogits", out->dlogits, out->logits,
                 [&](const std::vector<float> &values) {
-                  return RowSumProduct(CrossEntropyHost(values, labels), ones);
+                  return RowSumProduct(CrossEntropyHost(values, out->labels),
+                                       ones);
                 });
+  return 0;
+}
 
-  DumpFloats("ln_x", x);
-  DumpFloats("ln_gamma", gamma);
-  DumpFloats("ln_beta", beta);
-  DumpFloats("ln_dy", dy);
+}  // namespace
+
+int main() {
+  std::mt19937 gen(42);
+  LayerNormResult ln;
+  if (TestLayerNorm(gen, &ln) != 0) {
+    return 1;
+  }
+  CeResult ce;
+  if (TestSoftmaxCe(gen, &ce) != 0) {
+    return 1;
+  }
+  DumpFloats("ln_x", ln.x);
+  DumpFloats("ln_gamma", ln.gamma);
+  DumpFloats("ln_beta", ln.beta);
+  DumpFloats("ln_dy", ln.dy);
   DumpFloats("ln_eps", {eps});
-  DumpFloats("ln_y", y);
-  DumpFloats("ln_dx", dx);
-  DumpFloats("ln_dgamma", dgamma);
-  DumpFloats("ln_dbeta", dbeta);
-  DumpFloats("ce_logits", logits);
-  DumpLabels("ce_labels", labels);
-  DumpFloats("ce_row_loss", row_loss);
-  DumpFloats("ce_dlogits", dlogits);
+  DumpFloats("ln_y", ln.y);
+  DumpFloats("ln_dx", ln.dx);
+  DumpFloats("ln_dgamma", ln.dgamma);
+  DumpFloats("ln_dbeta", ln.dbeta);
+  DumpFloats("ce_logits", ce.logits);
+  DumpLabels("ce_labels", ce.labels);
+  DumpFloats("ce_row_loss", ce.row_loss);
+  DumpFloats("ce_dlogits", ce.dlogits);
   std::printf("тесты операций: провалено %d\n", failures);
   return failures == 0 ? 0 : 1;
 }

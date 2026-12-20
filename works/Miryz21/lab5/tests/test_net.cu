@@ -77,6 +77,58 @@ std::vector<float> ToHost(const DeviceBuffer<float> &buf, std::size_t count) {
   return host;
 }
 
+// DUMP мета-данных, весов и активаций forward: стадии, линейные слои, логиты.
+void DumpForward(Network &net, const std::vector<float> &x,
+                 const std::vector<int> &labels, std::size_t batch) {
+  std::vector<int> sizes(seg_count);
+  for (std::size_t i = 0; i < seg_count; ++i) {
+    sizes[i] = static_cast<int>(seg_size_local[i]);
+  }
+  DumpInts("meta_sizes", sizes);
+  DumpInts("meta_labels", labels);
+  DumpFloats("w_params", ToHost(net.params, param_total_local).data(),
+             param_total_local);
+  DumpFloats("fwd_x", x.data(), x.size());
+  for (int i = 0; i < 5; ++i) {
+    // Выход стадии i: pool-стадия — stage[i], без pool — conv[i].
+    const DeviceBuffer<float> &out = conv_pool[i] ? net.stage[i] : net.conv[i];
+    const std::size_t side = stage_size[i];
+    const std::size_t count = batch * conv_filters[i] * side * side;
+    char tag[16];
+    std::snprintf(tag, sizeof(tag), "fwd_stage%d", i);
+    DumpFloats(tag, ToHost(out, count).data(), count);
+  }
+  DumpFloats("fwd_lin1", ToHost(net.lin1, batch * lin1_out).data(),
+             batch * lin1_out);
+  DumpFloats("fwd_lin1n", ToHost(net.lin1n, batch * lin1_out).data(),
+             batch * lin1_out);
+  DumpFloats("fwd_lin2", ToHost(net.lin2, batch * lin2_out).data(),
+             batch * lin2_out);
+  DumpFloats("fwd_logits", ToHost(net.logits, batch * num_classes).data(),
+             batch * num_classes);
+}
+
+// Срез градиента каждого сегмента: 64 индекса с равным шагом плюс сами
+// индексы (torch-эталон берёт те же позиции).
+void DumpGradSlices(const Network &net) {
+  const std::vector<float> grads = ToHost(net.grads, param_total_local);
+  for (std::size_t seg = 0; seg < seg_count; ++seg) {
+    const std::size_t size = seg_size_local[seg];
+    const std::size_t step = size < 64 ? 1 : size / 64;
+    std::vector<int> indices;
+    std::vector<float> values;
+    for (std::size_t k = 0; k < 64 && k * step < size; ++k) {
+      indices.push_back(static_cast<int>(k * step));
+      values.push_back(grads[net.seg_off[seg] + k * step]);
+    }
+    char tag[24];
+    std::snprintf(tag, sizeof(tag), "grad_idx%zu", seg);
+    DumpInts(tag, indices);
+    std::snprintf(tag, sizeof(tag), "grad_seg%zu", seg);
+    DumpFloats(tag, values.data(), values.size());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -116,52 +168,8 @@ int main() {
     std::printf("FAIL: backward сети\n");
     return 1;
   }
-
-  std::vector<int> sizes(seg_count);
-  for (std::size_t i = 0; i < seg_count; ++i) {
-    sizes[i] = static_cast<int>(seg_size_local[i]);
-  }
-  DumpInts("meta_sizes", sizes);
-  DumpInts("meta_labels", labels);
-  DumpFloats("w_params", ToHost(net.params, param_total_local).data(),
-             param_total_local);
-  DumpFloats("fwd_x", x.data(), x.size());
-  for (int i = 0; i < 5; ++i) {
-    // Выход стадии i: pool-стадия — stage[i], без pool — conv[i].
-    const DeviceBuffer<float> &out = conv_pool[i] ? net.stage[i] : net.conv[i];
-    const std::size_t side = stage_size[i];
-    const std::size_t count = batch * conv_filters[i] * side * side;
-    char tag[16];
-    std::snprintf(tag, sizeof(tag), "fwd_stage%d", i);
-    DumpFloats(tag, ToHost(out, count).data(), count);
-  }
-  DumpFloats("fwd_lin1", ToHost(net.lin1, batch * lin1_out).data(),
-             batch * lin1_out);
-  DumpFloats("fwd_lin1n", ToHost(net.lin1n, batch * lin1_out).data(),
-             batch * lin1_out);
-  DumpFloats("fwd_lin2", ToHost(net.lin2, batch * lin2_out).data(),
-             batch * lin2_out);
-  DumpFloats("fwd_logits", ToHost(net.logits, batch * num_classes).data(),
-             batch * num_classes);
-
-  // Срез градиента каждого сегмента: 64 индекса с равным шагом плюс сами
-  // индексы (torch-эталон берёт те же позиции).
-  const std::vector<float> grads = ToHost(net.grads, param_total_local);
-  for (std::size_t seg = 0; seg < seg_count; ++seg) {
-    const std::size_t size = seg_size_local[seg];
-    const std::size_t step = size < 64 ? 1 : size / 64;
-    std::vector<int> indices;
-    std::vector<float> values;
-    for (std::size_t k = 0; k < 64 && k * step < size; ++k) {
-      indices.push_back(static_cast<int>(k * step));
-      values.push_back(grads[net.seg_off[seg] + k * step]);
-    }
-    char tag[24];
-    std::snprintf(tag, sizeof(tag), "grad_idx%zu", seg);
-    DumpInts(tag, indices);
-    std::snprintf(tag, sizeof(tag), "grad_seg%zu", seg);
-    DumpFloats(tag, values.data(), values.size());
-  }
+  DumpForward(net, x, labels, batch);
+  DumpGradSlices(net);
   std::printf("тест сети: DUMP готов\n");
   DestroyNetwork(&net);
   return 0;
