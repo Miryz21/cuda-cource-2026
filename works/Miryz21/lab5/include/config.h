@@ -52,7 +52,7 @@ constexpr float ln_eps = 1e-5f;  // epsilon LayerNorm
 // Параметры обучения. Значения подобраны на val-сплите (таблица — в README).
 struct TrainConfig {
   std::uint32_t seed = default_seed;  // зерно ГСЧ (инициализация + тасовка)
-  float learning_rate = 0.05f;  // шаг SGD
+  float learning_rate = 0.01f;  // шаг SGD
   float momentum = 0.9f;        // коэффициент импульса SGD
   int epochs = 100;  // число проходов по обучающей выборке
   int batch_size = 64;  // размер мини-батча
