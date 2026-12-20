@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Графики отчёта lab4: сходимость, предсказания, ландшафт лосса (PCA).
+"""Графики отчёта lab4: сходимость, предсказания, ландшафт потерь (PCA).
 
-Скрипт сам запускает build/submission: обучение seed'ов 1–10 и дефолтного
-конфига, eval на val/test, затем три PNG в docs/images:
-  - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + mean±std;
-  - predictions.png — предсказания против sin(x) на test (дефолтный прогон);
-  - loss_terrain.png — 3D-ландшафт лосса по точкам train в 2D-срезе
-    пространства весов (PCA по весам 10 seed'ов и дефолта) + contours.
+Скрипт сам запускает build/submission: обучение seed'ов 1–10 и прогона по
+умолчанию с --log-weights (снимки весов каждые 10 эпох — линии пути до
+сходимости), eval на val/test, затем три PNG в docs/images:
+  - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
+  - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
+  - loss_terrain.png — 3D-ландшафт функции потерь в 2D-срезе пространства
+    весов (PCA) + контуры с траекториями обучения.
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -43,10 +44,10 @@ BIN = ROOT / "build" / "submission"
 DATA = ROOT / "data"
 IMAGES = ROOT / "docs" / "images"
 
-SEEDS = list(range(1, 11))  # ансамбль сходимости; дефолтный (seed 42) отдельно
+SEEDS = list(range(1, 11))  # ансамбль сходимости; прогон по умолчанию отдельно
 K_PARAM = 49  # float'ов в чекпоинте (kParamCount в config.h)
-GRID = 80  # разрешение сетки ландшафта лосса
-CHUNK = 100  # строк сетки на один промежуток numpy-прогона лосса
+GRID = 80  # разрешение сетки ландшафта функции потерь
+CHUNK = 100  # строк сетки на один промежуток numpy-прогона потерь
 
 
 def run(args):
@@ -78,17 +79,23 @@ def mse_against_sin(x_path, pred_path):
 
 
 def train_and_eval(seed, workdir):
-    """Обучение на train.txt + eval val/test. seed=None — дефолт из config.h.
+    """Обучение на train.txt + eval val/test. seed=None — прогон по умолчанию.
 
-    Возвращает: кривую лога, MSE val/test, веса чекпоинта, pred на test.
+    Обучение идёт с --log-weights: снимки весов каждые 10 эпох и финальный —
+    из них строятся линии пути до сходимости на ландшафте. Возвращает:
+    кривую лога, траектории весов, MSE val/test, веса чекпоинта,
+    предсказания на тесте.
     """
-    train_args = ["--mode", "train", "--input", str(DATA / "train.txt"),
+    train_args = ["--mode", "train", "--log-weights",
+                  "--input", str(DATA / "train.txt"),
                   "--output", str(workdir / "model.ckpt")]
     if seed is not None:
         train_args[2:2] = ["--seed", str(seed)]
     log = run(train_args)
     curve = [(int(m[0]), float(m[1]))
              for m in re.findall(r"Эпоха (\d+)/\d+: MSE=([-+0-9.eE]+)", log)]
+    traj = [(int(m[0]), np.array(m[1].split(), dtype=np.float64))
+            for m in re.findall(r"^W (\d+) (.+)$", log, re.M)]
     # eval читает model.ckpt из каталога --input: кладём x рядом с чекпоинтом.
     shutil.copy(DATA / "val.txt", workdir / "val.txt")
     shutil.copy(DATA / "test.txt", workdir / "test.txt")
@@ -103,6 +110,7 @@ def train_and_eval(seed, workdir):
     return {
         "seed": seed,
         "curve": curve,
+        "traj": traj,
         "val_mse": mse_against_sin(workdir / "val.txt", workdir / "pred_val.txt"),
         "test_mse": mse_against_sin(workdir / "test.txt", workdir / "pred_test.txt"),
         "weights": np.frombuffer(blob, dtype="<f4").astype(np.float64),
@@ -111,7 +119,7 @@ def train_and_eval(seed, workdir):
 
 
 def plot_convergence(results, default):
-    """G1: кривые MSE(train) по seed'ам, log-шкала, полоса mean±std, дефолт."""
+    """G1: кривые MSE на обучающей выборке по seed'ам, лог-шкала, разброс."""
     epochs = [e for e, _ in results[0]["curve"]]
     curves = np.array([[m for _, m in r["curve"]] for r in results])
     mean = curves.mean(axis=0)
@@ -121,16 +129,19 @@ def plot_convergence(results, default):
         ax.plot(epochs, [m for _, m in r["curve"]], color="gray", alpha=0.30,
                 lw=1)
     ax.fill_between(epochs, np.maximum(mean - std, 1e-6), mean + std,
-                    color="tab:blue", alpha=0.15, label="mean±std (10 seed'ов)")
-    ax.plot(epochs, mean, color="tab:blue", lw=1.5, label="mean (10 seed'ов)")
+                    color="tab:blue", alpha=0.15,
+                    label="средняя ± разброс (10 seed'ов)")
+    ax.plot(epochs, mean, color="tab:blue", lw=1.5,
+            label="средняя по 10 seed'ам")
     d_epochs = [e for e, _ in default["curve"]]
     d_mse = [m for _, m in default["curve"]]
     ax.plot(d_epochs, d_mse, color="tab:red", lw=2,
-            label=f"дефолт (seed 42): test MSE={default['test_mse']:.5f}")
+            label=f"по умолчанию (seed 42): MSE на тесте="
+                  f"{default['test_mse']:.5f}")
     ax.set_yscale("log")
     ax.set_xlabel("Эпоха")
-    ax.set_ylabel("MSE на train (точка каждые 10 эпох)")
-    ax.set_title("Сходимость: mini-batch SGD, lr=0.01, batch=64, 1000 эпох")
+    ax.set_ylabel("MSE на обучающей выборке (точка каждые 10 эпох)")
+    ax.set_title("Сходимость: mini-batch SGD (lr=0.01, батч=64, 1000 эпох)")
     ax.grid(alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -151,12 +162,13 @@ def plot_predictions(default, const_mse):
     fig, ax = plt.subplots(figsize=(8, 5), dpi=150)
     ax.plot(xs, sin, "k--", lw=1.5, label="sin(x)")
     ax.plot(xs, pred, color="tab:blue", lw=1.5,
-            label=f"pred (seed 42): MSE={default['test_mse']:.5f}, R²={r2:.3f}")
+            label=f"предсказания (seed 42): MSE={default['test_mse']:.5f}, "
+                  f"R²={r2:.3f}")
     ax.scatter([xs[i] for i in worst], [pred[i] for i in worst],
                color="tab:red", zorder=5, label="худшие точки (края ±π)")
     ax.set_xlabel("x")
     ax.set_ylabel("y")
-    ax.set_title("Качество на test: предсказания против sin(x)")
+    ax.set_title("Качество на тестовой выборке: предсказания против sin(x)")
     ax.grid(alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -167,7 +179,9 @@ def plot_predictions(default, const_mse):
 
 
 def grid_loss(weights, x, y):
-    """Loss на train для каждой строки weights (N, 49); чанками по памяти."""
+    """Функция потерь на обучающей выборке для каждой строки weights (N, 49);
+    чанками по памяти.
+    """
     w1 = weights[:, 0:16]
     b1 = weights[:, 16:32]
     w2 = weights[:, 32:48]
@@ -184,12 +198,14 @@ def grid_loss(weights, x, y):
 
 
 def plot_terrain(solutions, x, y):
-    """G3: 2D PCA-срез пространства весов; поверхность log10 MSE + contours.
+    """G3: 2D PCA-срез пространства весов; поверхность log10 MSE, контуры
+    и траектории обучения (снимки весов каждые 10 эпох).
 
-    Веса 11 решений (10 seed'ов + дефолт) центрируются, SVD даёт оси PC1/PC2;
-    сетка ±2.5σ вокруг центроида отображается обратно в 49 мер (усечённое
-    обратное PCA), лосс считается по точкам train. Точки решений
-    проецируются в те же координаты.
+    Веса 11 решений (10 seed'ов + прогон по умолчанию) центрируются, SVD
+    даёт оси PC1/PC2; сетка ±2.5σ вокруг центроида отображается обратно
+    в 49 мер (усечённое обратное PCA), функция потерь считается по точкам
+    обучающей выборки. Траектория каждого решения — проекция его снимков
+    весов (от инициализации до финала) в те же координаты.
     """
     wmat = np.array([s["weights"] for s in solutions])
     center = wmat.mean(axis=0)
@@ -209,33 +225,43 @@ def plot_terrain(solutions, x, y):
     fig = plt.figure(figsize=(14, 6), dpi=150)
     ax3d = fig.add_subplot(1, 2, 1, projection="3d")
     ax3d.plot_surface(g1, g2, loss, cmap="viridis", linewidth=0)
+    ax3d.view_init(elev=35, azim=-60)  # поворот: вся поверхность в кадре
+    ax3d.set_box_aspect((1.0, 1.0, 0.5))  # сжать по Z: наклон меньше 'режет'
     ax3d.set_xlabel("PC1")
     ax3d.set_ylabel("PC2")
-    ax3d.set_zlabel("log10 MSE (train)")
+    ax3d.set_zlabel("log10 MSE (обучающая выборка)")
     ax3d.set_title(
-        f"Ландшафт лосса: PCA {explained[0]:.0%}+{explained[1]:.0%} дисперсии"
+        f"Ландшафт функции потерь: PCA {explained[0]:.0%}+"
+        f"{explained[1]:.0%} дисперсии"
     )
     ax2d = fig.add_subplot(1, 2, 2)
     cs = ax2d.contourf(g1, g2, loss, levels=20, cmap="viridis")
-    fig.colorbar(cs, ax=ax2d, label="log10 MSE (train)")
+    fig.colorbar(cs, ax=ax2d, label="log10 MSE (обучающая выборка)")
     for s, (c1, c2) in zip(solutions, coords):
-        if s["seed"] is None:
-            ax2d.plot(c1, c2, "*", color="tab:red", markersize=14)
-            ax2d.annotate("42", (c1, c2), textcoords="offset points",
-                          xytext=(6, 6), fontsize=9, color="tab:red")
-        else:
-            ax2d.plot(c1, c2, "o", color="white", markersize=6,
-                      markeredgecolor="black", markeredgewidth=0.8)
-            ax2d.annotate(str(s["seed"]), (c1, c2), textcoords="offset points",
-                          xytext=(5, 5), fontsize=8)
+        # Траектория: проекция всех снимков весов (инициализация -> финал).
+        traj = (np.array([w for _, w in s["traj"]]) - center) @ vt[:2].T
+        is_default = s["seed"] is None
+        ax2d.plot(traj[:, 0], traj[:, 1],
+                  color="tab:red" if is_default else "gray",
+                  lw=1.6 if is_default else 0.7,
+                  alpha=0.9 if is_default else 0.4, zorder=3)
+        # Финал: красный кружок по умолчанию, белый — seed'ы (без звезды).
+        ax2d.plot(c1, c2, "o", color="tab:red" if is_default else "white",
+                  markersize=8 if is_default else 6,
+                  markeredgecolor="darkred" if is_default else "black",
+                  markeredgewidth=0.8, zorder=4)
+        ax2d.annotate("42" if is_default else str(s["seed"]), (c1, c2),
+                      textcoords="offset points", xytext=(6, 6),
+                      fontsize=9 if is_default else 8,
+                      color="tab:red" if is_default else "black")
     ax2d.set_xlabel("PC1")
     ax2d.set_ylabel("PC2")
-    ax2d.set_title("Contours + обученные точки (seed'ы и дефолт)")
+    ax2d.set_title("Контуры и траектории обучения (инициализация -> финал)")
     ax2d.legend(handles=[
-        Line2D([], [], marker="o", color="white", markerfacecolor="white",
-               markeredgecolor="black", label="seed 1–10"),
-        Line2D([], [], marker="*", color="tab:red", linestyle="none",
-               label="дефолт (seed 42)"),
+        Line2D([], [], color="gray", lw=0.7, alpha=0.6,
+               label="траектории seed 1–10"),
+        Line2D([], [], color="tab:red", lw=1.6,
+               label="по умолчанию (seed 42)"),
     ], loc="lower left", fontsize=8)
     fig.tight_layout()
     path = IMAGES / "loss_terrain.png"
@@ -267,7 +293,7 @@ def main():
         default_work = tmpdir / "default"
         default_work.mkdir()
         default = train_and_eval(None, default_work)
-        print(f"дефолт (seed 42): val={default['val_mse']:.6f} "
+        print(f"по умолчанию (seed 42): val={default['val_mse']:.6f} "
               f"test={default['test_mse']:.6f}")
 
         # Константный прогноз по обучающим y (эталон сравнения, строка 32).
