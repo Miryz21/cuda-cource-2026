@@ -314,38 +314,8 @@ int QueryWorkspace(Network *net, std::size_t *bytes) {
   return 0;
 }
 
-}  // namespace
-
-int InitNetwork(Network *net, std::size_t batch) {
-  CUDNN_CHECK(cudnnCreate(&net->cudnn));
-  if (cublasCreate(&net->blas) != CUBLAS_STATUS_SUCCESS) {
-    std::cerr << "ошибка cuBLAS create\n";
-    return 1;
-  }
-  std::size_t offset = 0;
-  for (std::size_t i = 0; i < seg_count; ++i) {
-    net->seg_off[i] = offset;
-    offset += seg_size[i];
-  }
-  net->params = DeviceBuffer<float>(param_total);
-  net->grads = DeviceBuffer<float>(param_total);
-  net->momentum = DeviceBuffer<float>(param_total);
-  CUDA_CHECK(cudaMemset(net->momentum.Get(), 0, param_total * sizeof(float)));
-  return ResizeNetwork(net, batch);
-}
-
-void DestroyNetwork(Network *net) {
-  DestroyDescriptors(net);
-  if (net->cudnn != nullptr) {
-    CUDNN_CHECK_VOID(cudnnDestroy(net->cudnn));
-    net->cudnn = nullptr;
-  }
-  if (net->blas != nullptr) {
-    cublasDestroy(net->blas);
-    net->blas = nullptr;
-  }
-}
-
+// Пересоздаёт буферы активаций и дескрипторы под новый batch; вызывается
+// из InitNetwork и EnsureBatchSize. Код: 0 — успех, 1 — ошибка.
 int ResizeNetwork(Network *net, std::size_t batch) {
   if (batch == 0) {
     return 1;
@@ -384,9 +354,39 @@ int ResizeNetwork(Network *net, std::size_t batch) {
   return 0;
 }
 
-std::size_t NetworkParamCount() {
-  return param_total;
+}  // namespace
+
+int InitNetwork(Network *net, std::size_t batch) {
+  CUDNN_CHECK(cudnnCreate(&net->cudnn));
+  if (cublasCreate(&net->blas) != CUBLAS_STATUS_SUCCESS) {
+    std::cerr << "ошибка cuBLAS create\n";
+    return 1;
+  }
+  std::size_t offset = 0;
+  for (std::size_t i = 0; i < seg_count; ++i) {
+    net->seg_off[i] = offset;
+    offset += seg_size[i];
+  }
+  net->params = DeviceBuffer<float>(param_total);
+  net->grads = DeviceBuffer<float>(param_total);
+  net->momentum = DeviceBuffer<float>(param_total);
+  CUDA_CHECK(cudaMemset(net->momentum.Get(), 0, param_total * sizeof(float)));
+  return ResizeNetwork(net, batch);
 }
+
+void DestroyNetwork(Network *net) {
+  DestroyDescriptors(net);
+  if (net->cudnn != nullptr) {
+    CUDNN_CHECK_VOID(cudnnDestroy(net->cudnn));
+    net->cudnn = nullptr;
+  }
+  if (net->blas != nullptr) {
+    cublasDestroy(net->blas);
+    net->blas = nullptr;
+  }
+}
+
+std::size_t NetworkParamCount() { return param_total; }
 
 int EnsureBatchSize(Network &net, std::size_t batch) {
   return net.batch == batch ? 0 : ResizeNetwork(&net, batch);

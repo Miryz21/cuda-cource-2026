@@ -90,10 +90,6 @@ int InitNetwork(Network *net, std::size_t batch);
 // Освобождает дескрипторы и handles; буферы освободит DeviceBuffer.
 void DestroyNetwork(Network *net);
 
-// Пересоздаёт дескрипторы cuDNN под новый batch (буферы под него же).
-// Код: 0 — успех, 1 — ошибка.
-int ResizeNetwork(Network *net, std::size_t batch);
-
 // Пересоздаёт буферы и дескрипторы, только если batch отличается текущего.
 // Код: 0 — успех, 1 — ошибка.
 int EnsureBatchSize(Network &net, std::size_t batch);

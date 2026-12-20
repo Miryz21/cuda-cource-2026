@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "config.h"
-#include "data.cuh"
 #include "eval.cuh"
 #include "train.cuh"
 

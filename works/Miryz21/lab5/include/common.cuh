@@ -25,7 +25,7 @@
     return;                                                                       \
   }
 
-// Сумма и максимум по всему блоку: shuffle внутри варпа, затем по варпам.
+// Сумма по всему блоку: shuffle внутри варпа, затем по варпам.
 // shared — массив не менее 32 float'ов на блок (выделяет вызывающее ядро);
 // в начале функции есть синхронизация, поэтому повторные вызовы безопасны.
 __device__ inline float BlockReduceSum(float value, float *shared) {
@@ -45,32 +45,6 @@ __device__ inline float BlockReduceSum(float value, float *shared) {
   if (warp == 0) {
     for (int offset = 16; offset > 0; offset >>= 1) {
       value += __shfl_down_sync(0xffffffffu, value, offset);
-    }
-    if (lane == 0) {
-      shared[0] = value;
-    }
-  }
-  __syncthreads();
-  return shared[0];
-}
-
-__device__ inline float BlockReduceMax(float value, float *shared) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
-  }
-  __syncthreads();
-  if (lane == 0) {
-    shared[warp] = value;
-  }
-  __syncthreads();
-  const int num_warps = (blockDim.x + 31) >> 5;
-  value = threadIdx.x < num_warps ? shared[threadIdx.x] : -INFINITY;
-  __syncthreads();
-  if (warp == 0) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
     }
     if (lane == 0) {
       shared[0] = value;

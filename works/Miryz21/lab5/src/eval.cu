@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -83,8 +85,9 @@ int WriteErrorList(const Dataset &ds, const std::vector<int> &preds,
   return WriteLines(path, indices);
 }
 
-}  // namespace
-
+// Forward по всему датасету кусками по eval_chunk; предсказания в порядке
+// входа. pixels — хост-буфер пикселей (stride 3072 байта на запись).
+// Код: 0 — успех, 1 — ошибка CUDA.
 int PredictDataset(Network &net, const std::uint8_t *pixels, std::size_t count,
                    std::vector<int> *preds) {
   preds->assign(count, 0);
@@ -114,6 +117,8 @@ int PredictDataset(Network &net, const std::uint8_t *pixels, std::size_t count,
   }
   return 0;
 }
+
+}  // namespace
 
 int RunEval(const EvalRequest &req) {
   Dataset ds;

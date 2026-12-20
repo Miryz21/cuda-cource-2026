@@ -12,6 +12,34 @@ namespace {
 
 constexpr int block_threads = 256;  // потоков в блоке на строку
 
+// Максимум по всему блоку (та же схема, что BlockReduceSum в common.cuh):
+// shuffle внутри варпа, затем по варпам; используется ядрами ниже.
+__device__ inline float BlockReduceMax(float value, float *shared) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
+  }
+  __syncthreads();
+  if (lane == 0) {
+    shared[warp] = value;
+  }
+  __syncthreads();
+  const int num_warps = (blockDim.x + 31) >> 5;
+  value = threadIdx.x < num_warps ? shared[threadIdx.x] : -INFINITY;
+  __syncthreads();
+  if (warp == 0) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
+    }
+    if (lane == 0) {
+      shared[0] = value;
+    }
+  }
+  __syncthreads();
+  return shared[0];
+}
+
 // Forward одной строки: максимум (для устойчивости), сумма экспонент,
 // loss = log(sum(exp(l - max))) - (l[label] - max).
 __global__ void SoftmaxCeForwardKernel(const float *logits, const int *labels,
