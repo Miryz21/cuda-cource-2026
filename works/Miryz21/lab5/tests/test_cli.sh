@@ -68,12 +68,18 @@ check "пустой вход 2" 2 "$(run --input "$TMP/empty.bin" --output "$TMP
 check "усечённый вход 2" 2 "$(run --input "$TMP/trunc.bin" --output "$TMP/o.txt")"
 check "fine-метка вне диапазона 2" 2 "$(run --input "$TMP/badfine.bin" --output "$TMP/o.txt")"
 check "coarse-метка вне диапазона 2" 2 "$(run --input "$TMP/badcoarse.bin" --output "$TMP/o.txt")"
-check "errors-out в train 2" 2 "$(run --mode train --augment --errors-out "$TMP/e.txt" --input "$TMP/good.bin" --output "$TMP/o.ckpt")"
+check "errors-out в train 2" 2 \
+  "$(run --mode train --augment --errors-out "$TMP/e.txt" \
+     --input "$TMP/good.bin" --output "$TMP/o.ckpt")"
 check "augment в eval 2" 2 "$(run --augment --input "$TMP/good.bin" --output "$TMP/o.txt")"
-check "output=input в train 1" 1 "$(run --mode train --input "$TMP/good.bin" --output "$TMP/good.bin")"
+check "output=input в train 1" 1 \
+  "$(run --mode train --input "$TMP/good.bin" --output "$TMP/good.bin")"
 check "output=input в eval 1" 1 "$(run --input "$TMP/good.bin" --output "$TMP/good.bin")"
-check "output=чекпоинт 1" 1 "$(run --input "$TMP/withckpt/data.bin" --output "$TMP/withckpt/model.ckpt")"
-check "errors-out=output 1" 1 "$(run --input "$TMP/withckpt/data.bin" --output "$TMP/p.txt" --errors-out "$TMP/p.txt")"
+check "output=чекпоинт 1" 1 \
+  "$(run --input "$TMP/withckpt/data.bin" --output "$TMP/withckpt/model.ckpt")"
+check "errors-out=output 1" 1 \
+  "$(run --input "$TMP/withckpt/data.bin" --output "$TMP/p.txt" \
+     --errors-out "$TMP/p.txt")"
 ln -sf "$TMP/good.bin" "$TMP/link.bin"
 check "output через ссылку 1" 1 "$(run --input "$TMP/good.bin" --output "$TMP/link.bin")"
 check "eval без чекпоинта 2" 2 "$(run --input "$TMP/good.bin" --output "$TMP/p.txt")"

@@ -28,6 +28,27 @@ constexpr float norm_std[image_channels] = {0.267468f, 0.256565f, 0.276287f};
 // воспроизводимости; std::mt19937 конструируется из этого значения.
 constexpr std::uint32_t default_seed = 42;
 
+// Свёрточные слои AlexNet-style (таблица задания): фильтры, ядро, padding;
+// pool после ReLU стоит у слоёв 0, 1, 4. Каналов на входе i-го свёрточного
+// слоя: 3, затем фильтры предыдущего слоя.
+constexpr int conv_filters[5] = {64, 192, 384, 256, 256};
+constexpr int conv_kernel[5] = {3, 5, 3, 3, 3};
+constexpr int conv_pad[5] = {1, 2, 1, 1, 1};
+constexpr bool conv_pool[5] = {true, true, false, false, true};
+// Канал на входе свёртки i: 3 для первой, иначе фильтры предыдущей.
+constexpr int conv_in_channels[5] = {image_channels, 64, 192, 384, 256};
+// Пространственный размер выхода свёртки i до pool: 32, 16, 8, 8, 8.
+constexpr int conv_size[5] = {32, 16, 8, 8, 8};
+// Размер выхода стадии i после свёртки и pool: 16, 8, 8, 8, 4.
+constexpr int stage_size[5] = {16, 8, 8, 8, 4};
+
+// Полносвязная часть: flatten (256*4*4), Linear1+LayerNorm+ReLU, Linear2+
+// ReLU, Linear3 (логиты). LayerNorm по 512 признакам одной строки.
+constexpr int flatten_dim = conv_filters[4] * stage_size[4] * stage_size[4];
+constexpr int lin1_out = 512;
+constexpr int lin2_out = 256;
+constexpr float ln_eps = 1e-5f;  // epsilon LayerNorm
+
 // Параметры обучения. Значения подобраны на val-сплите (таблица — в README).
 struct TrainConfig {
   std::uint32_t seed = default_seed;  // зерно ГСЧ (инициализация + тасовка)
