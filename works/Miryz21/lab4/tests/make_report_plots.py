@@ -236,7 +236,7 @@ def plot_terrain(solutions, x, y):
 
     fig, ax = plt.subplots(figsize=(8, 6), dpi=150)
     cs = ax.contourf(gt, gs, loss, levels=24, cmap="viridis")
-    fig.colorbar(cs, ax=ax, label="log10 MSE (истинный, обучающая выборка)")
+    fig.colorbar(cs, ax=ax, label="log10 MSE на обучающей выборке")
     # Пунктир: прямая init -> решение (кратчайший путь по весам).
     ax.plot([0.0, 1.0], [0.0, 0.0], "--", color="white", lw=1.2, alpha=0.9,
             zorder=2)
@@ -252,23 +252,38 @@ def plot_terrain(solutions, x, y):
         segs, colors=ramp(frac[:-1]), zorder=4, linewidths=2.0))
     ax.plot(0.0, 0.0, "o", color="white", markersize=7,
             markeredgecolor="black", zorder=5)
-    ax.annotate("init", (0.0, 0.0), textcoords="offset points",
-                xytext=(8, 6), fontsize=9)
+    ax.annotate("инициализация, MSE ≈ 0.20", (0.0, 0.0),
+                textcoords="offset points", xytext=(8, 8), fontsize=8)
     ax.plot(t_traj[-1], s_traj[-1], "o", color="tab:red", markersize=8,
             markeredgecolor="darkred", zorder=5)
-    ax.annotate("42", (t_traj[-1], s_traj[-1]), textcoords="offset points",
-                xytext=(8, 6), fontsize=9, color="tab:red")
-    ax.set_xlabel("t: доля пути init -> решение")
-    ax.set_ylabel("s: поперёк пути")
-    ax.set_title("Истинный ландшафт лосса и траектория обучения (seed 42)\n"
-                 "цвет пути — эпоха: тёмный старт -> светлый финал")
+    ax.annotate("итог обучения, MSE ≈ 0.003", (t_traj[-1], s_traj[-1]),
+                textcoords="offset points", xytext=(-8, 12), fontsize=8,
+                ha="right", color="tab:red",
+                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
+    # Подписи ландшафта: куда ведёт SGD и почему прямая идёт дороже.
+    ax.annotate("дно долины: обучение идёт здесь", xy=(0.70, -0.78),
+                xytext=(0.82, -0.97), fontsize=8, ha="center",
+                arrowprops=dict(arrowstyle="->", color="black", lw=0.8),
+                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
+    ax.annotate("плечо долины: по прямой ошибка выше,\nSGD огибает его по дну",
+                xy=(0.60, 0.0), xytext=(0.40, 0.32), fontsize=8, ha="center",
+                arrowprops=dict(arrowstyle="->", color="black", lw=0.8),
+                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
+    ax.set_xlabel("t — доля пути от инициализации к решению")
+    ax.set_ylabel("s — отклонение вбок от этого пути")
+    ax.set_title("Ландшафт функции потерь вдоль пути обучения (seed 42)\n"
+                 "цвет траектории — эпоха: тёмный в начале, светлый в конце")
     ax.legend(handles=[
         Line2D([], [], ls="--", color="white", lw=1.2,
-               label="прямая init -> решение"),
+               label="прямая инициализация -> решение"),
         Line2D([], [], color=ramp(0.5), lw=2.0,
-               label="траектория SGD (цвет — эпоха)"),
+               label="траектория обучения (цвет — эпоха)"),
     ], loc="lower left", fontsize=8)
-    fig.tight_layout()
+    fig.text(0.5, 0.01,
+             "w(t, s) = w_init + t·d + s·u: d — направление инициализация -> "
+             "решение, u — поперечное направление; цвет поля — MSE на train",
+             ha="center", fontsize=8)
+    fig.tight_layout(rect=[0.0, 0.045, 1.0, 1.0])
     path = IMAGES / "loss_terrain.png"
     fig.savefig(path)
     plt.close(fig)
