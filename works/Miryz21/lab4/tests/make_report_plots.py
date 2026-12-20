@@ -209,6 +209,8 @@ def plot_terrain(solutions, x, y):
     на train для полных векторов весов (без усечения): вдоль траектории
     отклонение поля <= 0.27 log10. Малиновая линия — траектория обучения:
     от светлого старта (высокая ошибка) по дну долины к тёмному итогу.
+    Сноска графика содержит формулу координат и долю дисперсии дельты
+    весов, описанную плоскостью (направление пути, u).
     """
     sol = next(s for s in solutions if s["seed"] is None)
     traj = np.array([w for _, w in sol["traj"]])
@@ -221,6 +223,11 @@ def plot_terrain(solutions, x, y):
     dev_perp = dev - np.outer(dev @ d_hat, d_hat)
     u = np.linalg.svd(dev_perp, full_matrices=False)[2][0]
     path_len = np.linalg.norm(d)  # длина прямой в единицах весов
+    # Доля дисперсии дельты весов, описанная плоскостью (направление пути, u).
+    # Первый снимок (нулевая дельта) исключаем: 0/0 не определено.
+    resid = dev - np.outer(dev @ d_hat, d_hat) - np.outer(dev @ u, u)
+    plane_share = 1.0 - float(np.mean(np.sum(resid[1:]**2, axis=1)
+                                      / np.sum(dev[1:]**2, axis=1)))
     # Отклонение — в долях длины пути: обе оси безразмерные.
     s_traj = (dev @ u) / path_len
     s_lim = 1.25 * np.abs(s_traj).max()
@@ -257,10 +264,13 @@ def plot_terrain(solutions, x, y):
                  "малиновая линия — траектория обучения (seed 42)")
     fig.text(0.5, 0.005,
              "пространство — 49-мерное пространство весов сети 1→16→1: точка "
-             "в нём — копия весов;\nпуть — прямая между начальными и итоговыми "
-             "весами; отклонение — поперёк неё",
+             "в нём — копия весов\n"
+             f"путь — прямая от w(0) к w(1) длиной ‖d‖ = {path_len:.2f}; "
+             "отклонение — поперёк неё\n"
+             f"Δw(t) = w(t) − w(0); x = (Δw·d̂)/‖d‖, y = (Δw·u)/‖d‖; "
+             f"плоскость (d̂, u) описывает {plane_share:.1%} дельты",
              ha="center", va="bottom", fontsize=8)
-    fig.tight_layout(rect=[0.0, 0.07, 1.0, 1.0])
+    fig.tight_layout(rect=[0.0, 0.10, 1.0, 1.0])
     path = IMAGES / "loss_terrain.png"
     fig.savefig(path)
     plt.close(fig)
