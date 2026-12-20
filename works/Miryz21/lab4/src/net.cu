@@ -79,6 +79,7 @@ int Init(Network &net, int capacity) {
   CUBLAS_CHECK(cublasCreate(&net.cublas));
   CUDNN_CHECK(cudnnCreate(&net.cudnn));
   CUDNN_CHECK(cudnnCreateActivationDescriptor(&net.act));
+  // Коэффициент активации нужен только ReLU-режимам; у нас tanh — 0.0.
   CUDNN_CHECK(cudnnSetActivationDescriptor(net.act, CUDNN_ACTIVATION_TANH,
                                            CUDNN_NOT_PROPAGATE_NAN, 0.0));
   CUDNN_CHECK(cudnnCreateTensorDescriptor(&net.tensor));
@@ -121,14 +122,15 @@ namespace {
 // Скрытый слой: count = 16 (у каждого нейрона свой bias);
 // выходной: count = 1 (один bias на весь батч).
 __global__ void AddBiasKernel(float *data, const float *bias, int n,
-                              int bias_count) {
+                              int bias_count) {  // Map-ядро
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     data[i] += bias[i % bias_count];
   }
 }
 
-// Запуск AddBiasKernel: 1D-сетка из 256-поточных блоков (стиль лекций).
+// Запуск AddBiasKernel: 1D-сетка из 256-поточных блоков (стиль лекций);
+// число блоков округляется вверх до целого.
 void AddBias(float *data, const float *bias, int n, int bias_count) {
   constexpr int threads = 256;
   const int blocks = (n + threads - 1) / threads;
