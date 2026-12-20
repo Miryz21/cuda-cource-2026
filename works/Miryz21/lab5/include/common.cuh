@@ -25,15 +25,71 @@
     return;                                                                       \
   }
 
-// Device-буфер float'ов: cudaMalloc в конструкторе, cudaFree в деструкторе.
-// Копирование запрещено (защита от double-free), перемещение разрешено
-// (передача владения). Нулевой размер допустим: Get() == nullptr.
+// Сумма и максимум по всему блоку: shuffle внутри варпа, затем по варпам.
+// shared — массив не менее 32 float'ов на блок (выделяет вызывающее ядро);
+// в начале функции есть синхронизация, поэтому повторные вызовы безопасны.
+__device__ inline float BlockReduceSum(float value, float *shared) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  __syncthreads();
+  if (lane == 0) {
+    shared[warp] = value;
+  }
+  __syncthreads();
+  const int num_warps = (blockDim.x + 31) >> 5;
+  value = threadIdx.x < num_warps ? shared[threadIdx.x] : 0.0f;
+  __syncthreads();
+  if (warp == 0) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    if (lane == 0) {
+      shared[0] = value;
+    }
+  }
+  __syncthreads();
+  return shared[0];
+}
+
+__device__ inline float BlockReduceMax(float value, float *shared) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
+  }
+  __syncthreads();
+  if (lane == 0) {
+    shared[warp] = value;
+  }
+  __syncthreads();
+  const int num_warps = (blockDim.x + 31) >> 5;
+  value = threadIdx.x < num_warps ? shared[threadIdx.x] : -INFINITY;
+  __syncthreads();
+  if (warp == 0) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
+    }
+    if (lane == 0) {
+      shared[0] = value;
+    }
+  }
+  __syncthreads();
+  return shared[0];
+}
+
+// Device-буфер элементов типа T: cudaMalloc в конструкторе, cudaFree в
+// деструкторе. Копирование запрещено (защита от double-free), перемещение
+// разрешено (передача владения). Нулевой размер допустим: Get() == nullptr.
+template <typename T>
 class DeviceBuffer {
  public:
   DeviceBuffer() = default;
   explicit DeviceBuffer(size_t n) {
     if (n > 0) {
-      CUDA_CHECK_VOID(cudaMalloc(&ptr_, n * sizeof(float)));
+      CUDA_CHECK_VOID(cudaMalloc(&ptr_, n * sizeof(T)));
     }
   }
   ~DeviceBuffer() { Release(); }
@@ -51,7 +107,7 @@ class DeviceBuffer {
     return *this;
   }
 
-  float *Get() const { return ptr_; }
+  T *Get() const { return ptr_; }
 
  private:
   void Release() {
@@ -61,7 +117,7 @@ class DeviceBuffer {
     }
   }
 
-  float *ptr_ = nullptr;
+  T *ptr_ = nullptr;
 };
 
 #endif  // LAB5_COMMON_CUH_
