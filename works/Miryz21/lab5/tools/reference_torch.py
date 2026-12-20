@@ -162,8 +162,9 @@ def main() -> int:
     val_pixels, val_fine = load_split(f"{args.data_dir}/val.bin")
     test_pixels, test_fine = load_split(f"{args.data_dir}/test.bin")
 
-    model = ReferenceNet().to(device)
-    init_he(model, args.seed)
+    model = ReferenceNet()
+    init_he(model, args.seed)  # инициализация на CPU: генератор там же
+    model = model.to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=args.momentum)
     shuffle_gen = torch.Generator().manual_seed(args.seed)
     augment_gen = torch.Generator().manual_seed(args.seed + 1)
