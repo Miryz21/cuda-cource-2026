@@ -6,8 +6,8 @@
 сходимости), eval на val/test, затем три PNG в docs/images:
   - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
   - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
-  - loss_terrain.png — единый график: истинный ландшафт лосса в координатах
-    спуска (t, s) и траектория обучения поверх него.
+  - loss_terrain.png — ландшафт ошибки (истинный MSE на train) и траектория
+    обучения (seed 42).
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -30,7 +30,6 @@ import matplotlib
 matplotlib.use("Agg")  # без GUI: запись PNG в файл
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
-from matplotlib.lines import Line2D
 
 # cuDNN-загрузчик: та же конвенция, что в tests/run_tests.sh (CUDNN_ROOT).
 _CUDNN = os.environ.get("CUDNN_ROOT", "")
@@ -199,21 +198,18 @@ def grid_loss(weights, x, y):
 
 
 def plot_terrain(solutions, x, y):
-    """G3: единый график — истинный ландшафт лосса и траектория обучения.
+    """G3: ландшафт ошибки и траектория обучения — один простой график.
 
-    Координаты среза — система спуска прогона по умолчанию (seed 42):
-    t — доля пути по прямой init -> решение, s — поперечное смещение вдоль
-    главного поперечного направления его траектории; u — первое главное
-    направление отклонений траектории, ортогональных прямой. Поле — истинный
-    log10 MSE семейства w(t, s) = w_init + t*d + s*u по всем 49 мерам (без
-    усечения): вдоль траектории |поле - истина| <= 0.27 log10, поэтому
-    траектория лежит на изображённом ландшафте (стиль 2D-среза с наложенным
-    путём оптимизации: Li et al., 2018; Liu et al., 2026). Пунктир — прямая
-    init -> решение: видно, как SGD обходит гребень по дну долины.
+    Координаты — спуск прогона по умолчанию (seed 42): x — доля пути по
+    прямой от инициализации к итогу, y — отклонение вбок от этого пути (u —
+    главное поперечное направление траектории). Поле — истинный log10 MSE
+    на train для полных векторов весов w(t, s) = w_init + t*d + s*u (без
+    усечения): вдоль траектории отклонение поля <= 0.27 log10. Малиновая
+    линия — траектория обучения: от светлого старта (высокая ошибка) по дну
+    долины к тёмному итогу.
     """
     sol = next(s for s in solutions if s["seed"] is None)
     traj = np.array([w for _, w in sol["traj"]])
-    tags = np.array([t for t, _ in sol["traj"]], dtype=float)
     w_init = traj[0]
     d = sol["weights"] - w_init  # прямая init -> решение (49 мер)
     d_hat = d / np.linalg.norm(d)
@@ -234,56 +230,25 @@ def plot_terrain(solutions, x, y):
         GRID, GRID
     )
 
-    fig, ax = plt.subplots(figsize=(8, 6), dpi=150)
+    fig, ax = plt.subplots(figsize=(7, 5.5), dpi=150)
     cs = ax.contourf(gt, gs, loss, levels=24, cmap="viridis")
-    fig.colorbar(cs, ax=ax, label="log10 MSE на обучающей выборке")
-    # Пунктир: прямая init -> решение (кратчайший путь по весам).
-    ax.plot([0.0, 1.0], [0.0, 0.0], "--", color="white", lw=1.2, alpha=0.9,
-            zorder=2)
-    # Траектория SGD: цвет сегмента — доля эпохи (plasma: тёмный старт ->
-    # жёлтый финал), тонкая белая подложка для читаемости на любом поле.
-    frac = (tags - tags[0]) / (tags[-1] - tags[0])
+    fig.colorbar(cs, ax=ax, label="log10 MSE (train)")
+    # Траектория обучения: малиновая линия с белой подложкой для контраста.
     pts = np.stack([t_traj, s_traj], axis=1)
     segs = np.stack([pts[:-1], pts[1:]], axis=1)
-    ramp = plt.get_cmap("plasma")
     ax.add_collection(LineCollection(
         segs, colors="white", zorder=3, linewidths=3.0, alpha=0.6))
     ax.add_collection(LineCollection(
-        segs, colors=ramp(frac[:-1]), zorder=4, linewidths=2.0))
-    ax.plot(0.0, 0.0, "o", color="white", markersize=7,
+        segs, colors="crimson", zorder=4, linewidths=1.8))
+    # Концы пути: белый — начало (высокая ошибка), малиновый — итог.
+    ax.plot(t_traj[0], s_traj[0], "o", color="white", markersize=7,
             markeredgecolor="black", zorder=5)
-    ax.annotate("инициализация, MSE ≈ 0.20", (0.0, 0.0),
-                textcoords="offset points", xytext=(8, 8), fontsize=8)
-    ax.plot(t_traj[-1], s_traj[-1], "o", color="tab:red", markersize=8,
+    ax.plot(t_traj[-1], s_traj[-1], "o", color="crimson", markersize=8,
             markeredgecolor="darkred", zorder=5)
-    ax.annotate("итог обучения, MSE ≈ 0.003", (t_traj[-1], s_traj[-1]),
-                textcoords="offset points", xytext=(-8, 12), fontsize=8,
-                ha="right", color="tab:red",
-                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
-    # Подписи ландшафта: куда ведёт SGD и почему прямая идёт дороже.
-    ax.annotate("дно долины: обучение идёт здесь", xy=(0.70, -0.78),
-                xytext=(0.82, -0.97), fontsize=8, ha="center",
-                arrowprops=dict(arrowstyle="->", color="black", lw=0.8),
-                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
-    ax.annotate("плечо долины: по прямой ошибка выше,\nSGD огибает его по дну",
-                xy=(0.60, 0.0), xytext=(0.40, 0.32), fontsize=8, ha="center",
-                arrowprops=dict(arrowstyle="->", color="black", lw=0.8),
-                bbox=dict(fc="white", alpha=0.75, ec="none", pad=1.5))
-    ax.set_xlabel("t — доля пути от инициализации к решению")
-    ax.set_ylabel("s — отклонение вбок от этого пути")
-    ax.set_title("Ландшафт функции потерь вдоль пути обучения (seed 42)\n"
-                 "цвет траектории — эпоха: тёмный в начале, светлый в конце")
-    ax.legend(handles=[
-        Line2D([], [], ls="--", color="white", lw=1.2,
-               label="прямая инициализация -> решение"),
-        Line2D([], [], color=ramp(0.5), lw=2.0,
-               label="траектория обучения (цвет — эпоха)"),
-    ], loc="lower left", fontsize=8)
-    fig.text(0.5, 0.01,
-             "w(t, s) = w_init + t·d + s·u: d — направление инициализация -> "
-             "решение, u — поперечное направление; цвет поля — MSE на train",
-             ha="center", fontsize=8)
-    fig.tight_layout(rect=[0.0, 0.045, 1.0, 1.0])
+    ax.set_xlabel("путь от инициализации к итогу (доля пути)")
+    ax.set_ylabel("отклонение от этого пути")
+    ax.set_title("Траектория обучения на ландшафте ошибки (seed 42)")
+    fig.tight_layout()
     path = IMAGES / "loss_terrain.png"
     fig.savefig(path)
     plt.close(fig)
