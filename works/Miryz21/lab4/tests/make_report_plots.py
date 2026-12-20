@@ -6,8 +6,8 @@
 сходимости), eval на val/test, затем три PNG в docs/images:
   - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
   - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
-  - loss_terrain.png — истинный лосс вдоль спуска init->решение (t, s) +
-    2D-срез пространства весов с траекториями, окрашенными по эпохам.
+  - loss_terrain.png — единый график: истинный ландшафт лосса в координатах
+    спуска (t, s) и траектория обучения поверх него.
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -199,40 +199,23 @@ def grid_loss(weights, x, y):
 
 
 def plot_terrain(solutions, x, y):
-    """G3: два взгляда на пространство весов и лосс.
+    """G3: единый график — истинный ландшафт лосса и траектория обучения.
 
-    Левая панель — истинный лосс (все 49 мер, без усечения) прогона по
-    умолчанию в координатах спуска: t — доля пути init -> решение, s —
-    поперечное смещение вдоль главного поперечного направления траектории;
-    поверх поверхности проложена сама траектория обучения. Правая панель —
-    2D-срез лосса через центроид траекторий всех прогонов вдоль PC1/PC2
-    (PCA по снимкам весов --log-weights, Goodfellow et al., 2015), траектории
-    окрашены по эпохам (белый старт -> тёмный финал); реконструкция усечённая,
-    абсолютные значения поля завышены.
+    Координаты среза — система спуска прогона по умолчанию (seed 42):
+    t — доля пути по прямой init -> решение, s — поперечное смещение вдоль
+    главного поперечного направления его траектории; u — первое главное
+    направление отклонений траектории, ортогональных прямой. Поле — истинный
+    log10 MSE семейства w(t, s) = w_init + t*d + s*u по всем 49 мерам (без
+    усечения): вдоль траектории |поле - истина| <= 0.27 log10, поэтому
+    траектория лежит на изображённом ландшафте (стиль 2D-среза с наложенным
+    путём оптимизации: Li et al., 2018; Liu et al., 2026). Пунктир — прямая
+    init -> решение: видно, как SGD обходит гребень по дну долины.
     """
-    wmat = np.array([s["weights"] for s in solutions])
-    traj_all = np.vstack(
-        [np.array([w for _, w in s["traj"]]) for s in solutions])
-    center = traj_all.mean(axis=0)
-    _, _, vt = np.linalg.svd(traj_all - center, full_matrices=False)
-    coords = (wmat - center) @ vt[:2].T
-    proj_all = (traj_all - center) @ vt[:2].T
-
-    lim = 2.5 * proj_all.std(axis=0)
-    p1 = np.linspace(-lim[0], lim[0], GRID)
-    p2 = np.linspace(-lim[1], lim[1], GRID)
-    g1, g2 = np.meshgrid(p1, p2)
-    flat = np.stack([g1.ravel(), g2.ravel()], axis=1)
-    weights = center[None, :] + flat @ vt[:2]
-    loss = np.log10(np.maximum(grid_loss(weights, x, y), 1e-10)).reshape(
-        GRID, GRID
-    )
-
-    # Левая панель: истинный лосс в координатах спуска прогона по умолчанию.
     sol = next(s for s in solutions if s["seed"] is None)
     traj = np.array([w for _, w in sol["traj"]])
+    tags = np.array([t for t, _ in sol["traj"]], dtype=float)
     w_init = traj[0]
-    d = sol["weights"] - w_init  # прямая init -> решение
+    d = sol["weights"] - w_init  # прямая init -> решение (49 мер)
     d_hat = d / np.linalg.norm(d)
     dev = traj - w_init
     t_traj = (dev @ d_hat) / np.linalg.norm(d)  # доля пути по снимкам
@@ -240,78 +223,50 @@ def plot_terrain(solutions, x, y):
     dev_perp = dev - np.outer(dev @ d_hat, d_hat)
     u = np.linalg.svd(dev_perp, full_matrices=False)[2][0]
     s_traj = dev @ u
-    s_lim = 1.2 * np.abs(s_traj).max()
+    s_lim = 1.25 * np.abs(s_traj).max()
+
     tt = np.linspace(0.0, 1.0, GRID)
     ss = np.linspace(-s_lim, s_lim, GRID)
     gt, gs = np.meshgrid(tt, ss)
-    flat3 = np.stack([gt.ravel(), gs.ravel()], axis=1)
-    w3d = w_init + flat3[:, 0:1] * d + flat3[:, 1:2] * u
-    loss3d = np.log10(
-        np.maximum(grid_loss(w3d, x, y), 1e-10)).reshape(GRID, GRID)
-    z_traj = np.log10(np.maximum(grid_loss(traj, x, y), 1e-10))
-
-    fig = plt.figure(figsize=(14, 6), dpi=150)
-    ax3d = fig.add_subplot(1, 2, 1, projection="3d")
-    ax3d.plot_surface(gt, gs, loss3d, cmap="viridis", linewidth=0,
-                      alpha=0.65)  # прозрачность: линия спуска видна сквозь
-    # Траектория обучения поверх поверхности: белая подложка + линия.
-    ax3d.plot(t_traj, s_traj, z_traj, color="white", lw=3.0, alpha=0.8)
-    ax3d.plot(t_traj, s_traj, z_traj, color="crimson", lw=1.6)
-    ax3d.scatter([t_traj[0]], [s_traj[0]], [z_traj[0]], color="white",
-                 s=35, edgecolors="black", depthshade=False, zorder=10)
-    ax3d.text(t_traj[0], s_traj[0], z_traj[0], "init", fontsize=8,
-              ha="center", va="bottom")
-    ax3d.scatter([t_traj[-1]], [s_traj[-1]], [z_traj[-1]], color="tab:red",
-                 s=45, edgecolors="darkred", depthshade=False, zorder=10)
-    ax3d.text(t_traj[-1] - 0.02, s_traj[-1], z_traj[-1] + 0.3, "42",
-              fontsize=8, color="tab:red", ha="center", va="center")
-    ax3d.view_init(elev=32, azim=-65)
-    ax3d.set_box_aspect((1.0, 1.0, 0.5))  # сжать по Z: наклон меньше 'режет'
-    ax3d.set_xlabel("t: путь init -> решение")
-    ax3d.set_ylabel("s: поперёк пути")
-    ax3d.set_zlabel("log10 MSE (истинный)")
-    ax3d.set_title(
-        "Реальный ландшафт лосса вдоль спуска\n"
-        "линия — траектория обучения seed 42",
-        fontsize=10,
+    flat = np.stack([gt.ravel(), gs.ravel()], axis=1)
+    weights = w_init + flat[:, 0:1] * d + flat[:, 1:2] * u
+    loss = np.log10(np.maximum(grid_loss(weights, x, y), 1e-10)).reshape(
+        GRID, GRID
     )
-    ax2d = fig.add_subplot(1, 2, 2)
-    cs = ax2d.contourf(g1, g2, loss, levels=20, cmap="viridis")
-    fig.colorbar(cs, ax=ax2d, label="log10 MSE (срез, обучающая выборка)")
-    ramp = plt.get_cmap("gray_r")  # белый старт -> тёмный финал по эпохам
-    for s in solutions:
-        # Траектория: проекция снимков весов; цвет сегмента — доля эпохи.
-        pts = (np.array([w for _, w in s["traj"]]) - center) @ vt[:2].T
-        tags = np.array([t for t, _ in s["traj"]], dtype=float)
-        frac = (tags - tags[0]) / (tags[-1] - tags[0])
-        segs = np.stack([pts[:-1], pts[1:]], axis=1)
-        is_default = s["seed"] is None
-        # Белая подложка читается и на тёмном, и на светлом поле.
-        ax2d.add_collection(LineCollection(
-            segs, colors="white", zorder=2,
-            linewidths=2.4 if is_default else 1.6, alpha=0.7))
-        ax2d.add_collection(LineCollection(
-            segs, colors=ramp(frac[:-1]), zorder=3,
-            linewidths=1.6 if is_default else 1.0))
-    for s, (c1, c2) in zip(solutions, coords):
-        is_default = s["seed"] is None
-        ax2d.plot(c1, c2, "o", color="tab:red" if is_default else "white",
-                  markersize=8 if is_default else 6, zorder=4,
-                  markeredgecolor="darkred" if is_default else "black",
-                  markeredgewidth=0.8)
-        ax2d.annotate("42" if is_default else str(s["seed"]), (c1, c2),
-                      textcoords="offset points", xytext=(6, 6),
-                      fontsize=9 if is_default else 8,
-                      color="tab:red" if is_default else "black")
-    ax2d.set_xlabel("PC1")
-    ax2d.set_ylabel("PC2")
-    ax2d.set_title("Срез лосса и траектории обучения; цвет пути — эпоха "
-                   "(белый старт -> тёмный финал)")
-    ax2d.legend(handles=[
-        Line2D([], [], color="black", lw=1.0,
-               label="траектории seed 1–10 (цвет — эпоха)"),
-        Line2D([], [], color="tab:red", lw=1.6,
-               label="прогон по умолчанию (seed 42)"),
+
+    fig, ax = plt.subplots(figsize=(8, 6), dpi=150)
+    cs = ax.contourf(gt, gs, loss, levels=24, cmap="viridis")
+    fig.colorbar(cs, ax=ax, label="log10 MSE (истинный, обучающая выборка)")
+    # Пунктир: прямая init -> решение (кратчайший путь по весам).
+    ax.plot([0.0, 1.0], [0.0, 0.0], "--", color="white", lw=1.2, alpha=0.9,
+            zorder=2)
+    # Траектория SGD: цвет сегмента — доля эпохи (plasma: тёмный старт ->
+    # жёлтый финал), тонкая белая подложка для читаемости на любом поле.
+    frac = (tags - tags[0]) / (tags[-1] - tags[0])
+    pts = np.stack([t_traj, s_traj], axis=1)
+    segs = np.stack([pts[:-1], pts[1:]], axis=1)
+    ramp = plt.get_cmap("plasma")
+    ax.add_collection(LineCollection(
+        segs, colors="white", zorder=3, linewidths=3.0, alpha=0.6))
+    ax.add_collection(LineCollection(
+        segs, colors=ramp(frac[:-1]), zorder=4, linewidths=2.0))
+    ax.plot(0.0, 0.0, "o", color="white", markersize=7,
+            markeredgecolor="black", zorder=5)
+    ax.annotate("init", (0.0, 0.0), textcoords="offset points",
+                xytext=(8, 6), fontsize=9)
+    ax.plot(t_traj[-1], s_traj[-1], "o", color="tab:red", markersize=8,
+            markeredgecolor="darkred", zorder=5)
+    ax.annotate("42", (t_traj[-1], s_traj[-1]), textcoords="offset points",
+                xytext=(8, 6), fontsize=9, color="tab:red")
+    ax.set_xlabel("t: доля пути init -> решение")
+    ax.set_ylabel("s: поперёк пути")
+    ax.set_title("Истинный ландшафт лосса и траектория обучения (seed 42)\n"
+                 "цвет пути — эпоха: тёмный старт -> светлый финал")
+    ax.legend(handles=[
+        Line2D([], [], ls="--", color="white", lw=1.2,
+               label="прямая init -> решение"),
+        Line2D([], [], color=ramp(0.5), lw=2.0,
+               label="траектория SGD (цвет — эпоха)"),
     ], loc="lower left", fontsize=8)
     fig.tight_layout()
     path = IMAGES / "loss_terrain.png"
