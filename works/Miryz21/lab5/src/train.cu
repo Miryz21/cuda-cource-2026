@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -26,7 +27,7 @@ namespace {
 constexpr int block_threads = 256;
 constexpr std::size_t pixel_stride =
     static_cast<std::size_t>(image_channels) * plane_size;  // 3072 байта
-constexpr int crop_offsets = 9;  // смещений crop'а: 0..8 в поле 40x40
+constexpr int crop_offsets = 2 * crop_pad + 1;  // dy/dx: 0..8 в поле 40x40
 
 // Расписание learning rate: ступенчатое убывание — lr делится пополам на
 // 60% и 85% эпох (пороги и множитель подобраны на validation, таблица в
@@ -41,7 +42,8 @@ float LrAtEpoch(int epoch, const TrainConfig &cfg) {
   return lr;
 }
 
-// Сумма построчных лоссов батча в аккумулятор (один атомарный вызов на батч).
+// Сумма построчных лоссов батча: редьюс по блоку и один atomicAdd в
+// аккумулятор эпохи.
 __global__ void LossSumKernel(const float *row_loss, std::size_t batch,
                               float *total) {
   __shared__ float red[32];
@@ -97,10 +99,12 @@ struct TrainContext {
 };
 
 // Один батч: загрузка индексов/меток/аугментаций, подготовка входа,
-// forward, loss, backward, шаг SGD. Код: 0 — успех, 1 — ошибка.
+// forward, loss, backward, шаг SGD (augment и momentum — из req.config).
+// Код: 0 — успех, 1 — ошибка.
 int RunBatch(TrainContext &ctx, const std::vector<std::size_t> &order,
-             std::size_t begin, std::size_t size, bool augment,
-             std::mt19937 &rng, float lr, float momentum) {
+             std::size_t begin, std::size_t size, std::mt19937 &rng, float lr,
+             const TrainRequest &req) {
+  const bool augment = req.config.augment;
   BatchArrays arrays;
   FillBatchArrays(*ctx.ds, order, begin, size, augment, rng, &arrays);
   CUDA_CHECK(cudaMemcpy(ctx.d_indices.Get(), arrays.indices.data(),
@@ -132,7 +136,7 @@ int RunBatch(TrainContext &ctx, const std::vector<std::size_t> &order,
   if (BackwardNetwork(ctx.net, ctx.d_labels.Get()) != 0) {
     return 1;
   }
-  return SgdMomentumStep(ctx.net, lr, momentum) == 0 ? 0 : 1;
+  return SgdMomentumStep(ctx.net, lr, req.config.momentum) == 0 ? 0 : 1;
 }
 
 // Одна эпоха: тасовка, все батчи, средний loss по датасету.
@@ -146,8 +150,7 @@ int RunEpoch(TrainContext &ctx, std::vector<std::size_t> &order,
   for (std::size_t b = 0; b < BatchCount(ctx.ds->count, bs); ++b) {
     const std::size_t begin = b * bs;
     const std::size_t size = std::min(bs, ctx.ds->count - begin);
-    if (RunBatch(ctx, order, begin, size, req.config.augment, rng, lr,
-                 req.config.momentum) != 0) {
+    if (RunBatch(ctx, order, begin, size, rng, lr, req) != 0) {
       return 1;
     }
   }
@@ -189,6 +192,7 @@ int RunTraining(const TrainRequest &req) {
   TrainContext ctx;
   ctx.ds = &ds;
   if (InitTraining(&ctx, req) != 0) {
+    DestroyNetwork(&ctx.net);
     std::cerr << "не удалось инициализировать обучение\n";
     return 1;
   }
@@ -200,11 +204,14 @@ int RunTraining(const TrainRequest &req) {
     float loss = 0.0f;
     const float lr = LrAtEpoch(epoch, req.config);
     if (RunEpoch(ctx, order, rng, req, lr, &loss) != 0) {
-      std::cerr << "ошибка эпохи " << epoch << "\n";
+      DestroyNetwork(&ctx.net);
+      std::cerr << "ошибка эпохи " << epoch + 1 << "\n";
       return 1;
     }
+    // endl flushing the line: progress is visible even when stdout is
+    // redirected to a file.
     std::cout << "эпоха " << epoch + 1 << "/" << req.config.epochs
-              << ": train loss " << loss << ", lr " << lr << "\n";
+              << ": train loss " << loss << ", lr " << lr << std::endl;
   }
   const auto finish = std::chrono::steady_clock::now();
   const double seconds = std::chrono::duration<double>(finish - start).count();
@@ -214,7 +221,8 @@ int RunTraining(const TrainRequest &req) {
     std::cerr << "не удалось записать чекпоинт: " << req.output << "\n";
     return 1;
   }
-  std::cout << "обучение: " << seconds << " с, чекпоинт " << req.output << " ("
-            << params.size() << " параметров)\n";
+  std::cout << std::fixed << std::setprecision(1) << "обучение: " << seconds
+            << " с, чекпоинт " << req.output << " (" << params.size()
+            << " параметров)\n";
   return 0;
 }

@@ -11,7 +11,7 @@ namespace {
 constexpr int block_threads = 256;
 constexpr int plane = image_size * image_size;  // 1024 пикселя на канал
 constexpr int stride = image_channels * plane;  // 3072 байта на запись
-constexpr int pad = 4;  // поле 40x40 вокруг 32x32
+constexpr int pad = crop_pad;  // поле 40x40 вокруг 32x32
 
 // Константы нормализации из config.h в константной памяти устройства;
 // загружаются один раз при первом вызове PrepareBatch.

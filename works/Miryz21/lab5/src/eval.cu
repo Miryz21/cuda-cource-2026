@@ -136,6 +136,7 @@ int RunEval(const EvalRequest &req) {
   Network net;
   const std::size_t chunk = std::min(eval_chunk, ds.count);
   if (InitNetwork(&net, chunk) != 0 || CopyParamsFromHost(net, params) != 0) {
+    DestroyNetwork(&net);
     std::cerr << "не удалось инициализировать сеть из чекпоинта\n";
     return 1;
   }
