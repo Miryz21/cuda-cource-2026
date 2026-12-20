@@ -6,8 +6,8 @@
 сходимости), eval на val/test, затем три PNG в docs/images:
   - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
   - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
-  - loss_terrain.png — 3D-срез функции потерь через центроид траекторий (PCA)
-    + контурная панель с траекториями обучения, окрашенными по эпохам.
+  - loss_terrain.png — истинный лосс вдоль спуска init->решение (t, s) +
+    2D-срез пространства весов с траекториями, окрашенными по эпохам.
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -199,24 +199,22 @@ def grid_loss(weights, x, y):
 
 
 def plot_terrain(solutions, x, y):
-    """G3: проекция пространства весов и срез функции потерь.
+    """G3: два взгляда на пространство весов и лосс.
 
-    Базис: PCA по объединению снимков весов (--log-weights) всех прогонов;
-    top-2 оси ковариации траекторий совпадают с направлениями спуска обучения
-    (Goodfellow et al., 2015), поэтому траектории идут вдоль осей. Обе панели —
-    срез функции потерь через центроид траекторий вдоль PC1/PC2 (срез по
-    выбранным направлениям, Li et al., 2018): 3D-поверхность и контурная
-    панель. Поверх поля проложены траектории обучения, окрашенные по эпохам
-    (белый старт -> тёмный финал); усечённая реконструкция завышает
-    абсолютные значения поля, поэтому спуск читается по цвету пути, а не по
-    монотонности линии на поле.
+    Левая панель — истинный лосс (все 49 мер, без усечения) прогона по
+    умолчанию в координатах спуска: t — доля пути init -> решение, s —
+    поперечное смещение вдоль главного поперечного направления траектории;
+    поверх поверхности проложена сама траектория обучения. Правая панель —
+    2D-срез лосса через центроид траекторий всех прогонов вдоль PC1/PC2
+    (PCA по снимкам весов --log-weights, Goodfellow et al., 2015), траектории
+    окрашены по эпохам (белый старт -> тёмный финал); реконструкция усечённая,
+    абсолютные значения поля завышены.
     """
     wmat = np.array([s["weights"] for s in solutions])
     traj_all = np.vstack(
         [np.array([w for _, w in s["traj"]]) for s in solutions])
     center = traj_all.mean(axis=0)
-    _, sv, vt = np.linalg.svd(traj_all - center, full_matrices=False)
-    explained = sv**2 / (sv**2).sum()
+    _, _, vt = np.linalg.svd(traj_all - center, full_matrices=False)
     coords = (wmat - center) @ vt[:2].T
     proj_all = (traj_all - center) @ vt[:2].T
 
@@ -230,17 +228,51 @@ def plot_terrain(solutions, x, y):
         GRID, GRID
     )
 
+    # Левая панель: истинный лосс в координатах спуска прогона по умолчанию.
+    sol = next(s for s in solutions if s["seed"] is None)
+    traj = np.array([w for _, w in sol["traj"]])
+    w_init = traj[0]
+    d = sol["weights"] - w_init  # прямая init -> решение
+    d_hat = d / np.linalg.norm(d)
+    dev = traj - w_init
+    t_traj = (dev @ d_hat) / np.linalg.norm(d)  # доля пути по снимкам
+    # u: главное поперечное направление отклонений траектории от прямой.
+    dev_perp = dev - np.outer(dev @ d_hat, d_hat)
+    u = np.linalg.svd(dev_perp, full_matrices=False)[2][0]
+    s_traj = dev @ u
+    s_lim = 1.2 * np.abs(s_traj).max()
+    tt = np.linspace(0.0, 1.0, GRID)
+    ss = np.linspace(-s_lim, s_lim, GRID)
+    gt, gs = np.meshgrid(tt, ss)
+    flat3 = np.stack([gt.ravel(), gs.ravel()], axis=1)
+    w3d = w_init + flat3[:, 0:1] * d + flat3[:, 1:2] * u
+    loss3d = np.log10(
+        np.maximum(grid_loss(w3d, x, y), 1e-10)).reshape(GRID, GRID)
+    z_traj = np.log10(np.maximum(grid_loss(traj, x, y), 1e-10))
+
     fig = plt.figure(figsize=(14, 6), dpi=150)
     ax3d = fig.add_subplot(1, 2, 1, projection="3d")
-    ax3d.plot_surface(g1, g2, loss, cmap="viridis", linewidth=0)
-    ax3d.view_init(elev=35, azim=-60)  # поворот: вся поверхность в кадре
+    ax3d.plot_surface(gt, gs, loss3d, cmap="viridis", linewidth=0,
+                      alpha=0.65)  # прозрачность: линия спуска видна сквозь
+    # Траектория обучения поверх поверхности: белая подложка + линия.
+    ax3d.plot(t_traj, s_traj, z_traj, color="white", lw=3.0, alpha=0.8)
+    ax3d.plot(t_traj, s_traj, z_traj, color="crimson", lw=1.6)
+    ax3d.scatter([t_traj[0]], [s_traj[0]], [z_traj[0]], color="white",
+                 s=35, edgecolors="black", depthshade=False, zorder=10)
+    ax3d.text(t_traj[0], s_traj[0], z_traj[0], "init", fontsize=8,
+              ha="center", va="bottom")
+    ax3d.scatter([t_traj[-1]], [s_traj[-1]], [z_traj[-1]], color="tab:red",
+                 s=45, edgecolors="darkred", depthshade=False, zorder=10)
+    ax3d.text(t_traj[-1] - 0.02, s_traj[-1], z_traj[-1] + 0.3, "42",
+              fontsize=8, color="tab:red", ha="center", va="center")
+    ax3d.view_init(elev=32, azim=-65)
     ax3d.set_box_aspect((1.0, 1.0, 0.5))  # сжать по Z: наклон меньше 'режет'
-    ax3d.set_xlabel("PC1")
-    ax3d.set_ylabel("PC2")
-    ax3d.set_zlabel("log10 MSE (срез, обучающая выборка)")
+    ax3d.set_xlabel("t: путь init -> решение")
+    ax3d.set_ylabel("s: поперёк пути")
+    ax3d.set_zlabel("log10 MSE (истинный)")
     ax3d.set_title(
-        f"Срез функции потерь через центроид траекторий\n"
-        f"PCA {explained[0]:.0%}+{explained[1]:.0%} дисперсии",
+        "Реальный ландшафт лосса вдоль спуска\n"
+        "линия — траектория обучения seed 42",
         fontsize=10,
     )
     ax2d = fig.add_subplot(1, 2, 2)
