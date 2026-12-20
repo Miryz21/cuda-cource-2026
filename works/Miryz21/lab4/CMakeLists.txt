@@ -20,7 +20,7 @@ endif()
 
 add_executable(submission src/main.cu src/data.cu src/net.cu)
 target_include_directories(submission PRIVATE include ${CUDNN_INCLUDE_DIR})
-target_link_libraries(submission PRIVATE CUDA::cudart CUDA::cublas ${CUDNN_LIBRARY})
+target_link_libraries(submission PRIVATE CUDA::cudart ${CUDNN_LIBRARY})
 set_target_properties(
   submission
   PROPERTIES CXX_STANDARD 17

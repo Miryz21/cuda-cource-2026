@@ -4,7 +4,6 @@
 #ifndef LAB4_NET_CUH_
 #define LAB4_NET_CUH_
 
-#include <cublas_v2.h>
 #include <cudnn.h>
 
 #include <cstdint>
@@ -36,7 +35,6 @@ struct Network {
   DeviceBuffer dy, dh, dpre;
 
   // Handles и дескрипторы: создаются в Init, уничтожаются в ~Network.
-  cublasHandle_t cublas = nullptr;
   cudnnHandle_t cudnn = nullptr;
   cudnnActivationDescriptor_t act = nullptr;  // режим TANH
   cudnnTensorDescriptor_t tensor = nullptr;   // форма (N, 16, 1, 1)
@@ -52,8 +50,8 @@ int Init(Network &net, int capacity);
 // ГСЧ mt19937 на хосте, детерминирована по seed. Код: 0 — ок, 1 — ошибка.
 int InitRandomWeights(Network &net, std::uint32_t seed);
 
-// Forward батча: pre = x*w1 + b1; h = tanh(pre) (cuDNN);
-// pred = h*w2 + b2 (cuBLAS + Map-ядро для bias). Код: 0 — ок, 1 — ошибка.
+// Forward батча: pre = x*w1 + b1 и pred = h*w2 + b2 — объединённые ядра
+// (matmul+bias одним запуском); h = tanh(pre) — cuDNN. Код: 0 — ок, 1 — ошибка.
 int Forward(const Network &net, const Batch &batch);
 
 // MSE батча: свой Reduce-ядро sum((pred - y)^2)/size -> d_loss.

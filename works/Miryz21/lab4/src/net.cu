@@ -8,15 +8,9 @@
 #include "config.h"
 #include "net.cuh"
 
-// cuBLAS/cuDNN возвращают свои типы статусов, не cudaError_t — CUDA_CHECK
-// для них не подходит. Тот же паттерн, другой тип и строка ошибки.
+// cuDNN возвращает свой тип статуса, не cudaError_t — CUDA_CHECK
+// для него не подходит. Тот же паттерн, другой тип и строка ошибки.
 // Возврат захардкожен в 1: все функции net.cu возвращают int 0/1.
-#define CUBLAS_CHECK(call)                                               \
-  if (const cublasStatus_t st_ = (call); st_ != CUBLAS_STATUS_SUCCESS) { \
-    std::cerr << "cuBLAS ошибка: " << cublasGetStatusString(st_)         \
-              << " (строка " << __LINE__ << ")\n";                       \
-    return 1;                                                            \
-  }
 #define CUDNN_CHECK(call)                                                          \
   if (const cudnnStatus_t st_ = (call); st_ != CUDNN_STATUS_SUCCESS) {             \
     std::cerr << "cuDNN ошибка: " << cudnnGetErrorString(st_) << " (строка " \
@@ -67,16 +61,12 @@ Network::~Network() {
   if (cudnn != nullptr) {
     cudnnDestroy(cudnn);
   }
-  if (cublas != nullptr) {
-    cublasDestroy(cublas);
-  }
 }
 
 int Init(Network &net, int capacity) {
   AllocBuffers(net, capacity);
 
   // Handles и дескрипторы библиотек: создаются один раз, живут до ~Network.
-  CUBLAS_CHECK(cublasCreate(&net.cublas));
   CUDNN_CHECK(cudnnCreate(&net.cudnn));
   CUDNN_CHECK(cudnnCreateActivationDescriptor(&net.act));
   // Коэффициент активации нужен только ReLU-режимам; у нас tanh — 0.0.
@@ -118,22 +108,33 @@ int InitRandomWeights(Network &net, std::uint32_t seed) {
 }
 namespace {
 
-// Map: прибавляет к каждому элементу его bias: data[i] += bias[i % count].
-// Скрытый слой: count = 16 (у каждого нейрона свой bias);
-// выходной: count = 1 (один bias на весь батч).
-__global__ void AddBiasKernel(float *data, const float *bias, int n,
-                              int bias_count) {  // Map-ядро
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    data[i] += bias[i % bias_count];
+// Map: скрытый слой целиком: pre[16*i+j] = w1[j]*x[i] + b1[j].
+// Matmul и bias одним запуском (вместо sgemm + AddBiasKernel).
+// Поток на элемент: idx = 16*i + j — та же раскладка, что у pre.
+__global__ void PreKernel(float *pre, const float *x, const float *w1,
+                          const float *b1, int n) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n * kHiddenDim) {
+    const int i = idx / kHiddenDim;
+    const int j = idx % kHiddenDim;
+    pre[idx] = w1[j] * x[i] + b1[j];
   }
 }
 
-// Запуск AddBiasKernel: 1D-сетка из блоков по kThreads потоков (стиль
-// лекций); число блоков округляется вверх до целого.
-void AddBias(float *data, const float *bias, int n, int bias_count) {
-  const int blocks = (n + kThreads - 1) / kThreads;
-  AddBiasKernel<<<blocks, kThreads>>>(data, bias, n, bias_count);
+// Map+Reduce: выходной слой целиком:
+// pred[i] = sum_j w2[j]*h[16*i+j] + b2. Поток на пример;
+// сумма по 16 скрытым нейронам последовательная — детерминированный
+// порядок (вместо sgemm + AddBiasKernel).
+__global__ void PredKernel(float *pred, const float *h, const float *w2,
+                           const float *b2, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float acc = b2[0];
+    for (int j = 0; j < kHiddenDim; ++j) {
+      acc += w2[j] * h[i * kHiddenDim + j];
+    }
+    pred[i] = acc;
+  }
 }
 
 }  // namespace
@@ -141,17 +142,12 @@ void AddBias(float *data, const float *bias, int n, int bias_count) {
 int Forward(const Network &net, const Batch &batch) {
   const int n = batch.size;
   const float alpha = 1.0f;  // масштаб произведения
-  const float beta = 0.0f;  // beta = 0: C перезаписывается, не накапливается
+  const float beta = 0.0f;  // beta = 0: результат перезаписывается
 
-  // Слой 1 без bias: pre = x (*) w1 (внешнее произведение).
-  // cuBLAS мыслит столбцами: C (16 x n) = A (16 x 1) * B (1 x n);
-  // столбец c матрицы C — все 16 скрытых значений примера c (ldc = 16).
-  CUBLAS_CHECK(cublasSgemm(net.cublas, CUBLAS_OP_N, CUBLAS_OP_N, kHiddenDim, n,
-                           1, &alpha, net.hidden.w.Get(), kHiddenDim, batch.x,
-                           1, &beta, net.pre.Get(), kHiddenDim));
-
-  // Bias скрытого слоя: у каждого примера 16 значений, индекс i % 16.
-  AddBias(net.pre.Get(), net.hidden.b.Get(), n * kHiddenDim, kHiddenDim);
+  // Скрытый слой: matmul и bias одним запуском.
+  const int pre_blocks = (n * kHiddenDim + kThreads - 1) / kThreads;
+  PreKernel<<<pre_blocks, kThreads>>>(
+      net.pre.Get(), batch.x, net.hidden.w.Get(), net.hidden.b.Get(), n);
 
   // h = tanh(pre) — legacy API cuDNN. Число строк N дескриптора
   // перезадаётся: хвостовой батч короче capacity.
@@ -161,14 +157,10 @@ int Forward(const Network &net, const Batch &batch) {
                                      net.pre.Get(), &beta, net.tensor,
                                      net.h.Get()));
 
-  // Слой 2 без bias: pred = h * w2 (сумма по 16 скрытым значениям).
-  // Здесь C — столбец (1 x n): pred[c] = sum_j w2[j] * h[c * 16 + j].
-  CUBLAS_CHECK(cublasSgemm(net.cublas, CUBLAS_OP_N, CUBLAS_OP_N, 1, n,
-                           kHiddenDim, &alpha, net.out.w.Get(), 1, net.h.Get(),
-                           kHiddenDim, &beta, net.pred.Get(), 1));
-
-  // Bias выхода: одно значение на весь батч (bias_count = 1).
-  AddBias(net.pred.Get(), net.out.b.Get(), n, kOutputDim);
+  // Выходной слой: matmul и bias одним запуском.
+  const int pred_blocks = (n + kThreads - 1) / kThreads;
+  PredKernel<<<pred_blocks, kThreads>>>(net.pred.Get(), net.h.Get(),
+                                        net.out.w.Get(), net.out.b.Get(), n);
 
   // Ошибки запуска ядер (конфигурация или ранние асинхронные) всплывают здесь.
   CUDA_CHECK(cudaGetLastError());
@@ -194,17 +186,45 @@ __global__ void DhKernel(float *dh, const float *dy, const float *w2, int n) {
   }
 }
 
-// Reduce: сумма столбцов: out[j] = sum_i in[i*cols + j].
-// Один поток на столбец; строки суммируются последовательно (батч короток).
-__global__ void SumColumnsKernel(float *out, const float *in, int rows,
-                                 int cols) {
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j < cols) {
+// Reduce: градиенты выходного слоя одним запуском:
+// gw2[j] = sum_i dy[i]*h[16*i+j] и gb2 = sum_i dy[i].
+// Потоки 0..15 — по весу на каждый; 17-й поток — bias выхода
+// (вместо sgemm + SumColumnsKernel).
+__global__ void OutGradKernel(float *gw2, float *gb2, const float *h,
+                              const float *dy, int n) {
+  const int j = threadIdx.x;
+  if (j < kHiddenDim) {
     float acc = 0.0f;
-    for (int i = 0; i < rows; ++i) {
-      acc += in[i * cols + j];
+    for (int i = 0; i < n; ++i) {
+      acc += dy[i] * h[i * kHiddenDim + j];
     }
-    out[j] = acc;
+    gw2[j] = acc;
+  } else if (j == kHiddenDim) {  // bias выхода: одно значение
+    float acc = 0.0f;
+    for (int i = 0; i < n; ++i) {
+      acc += dy[i];
+    }
+    gb2[0] = acc;
+  }
+}
+
+// Reduce: градиенты скрытого слоя одним запуском:
+// gw1[j] = sum_i x[i]*dpre[16*i+j] и gb1[j] = sum_i dpre[16*i+j].
+// Поток на j: один проход по батчу заполняет обе суммы — dpre
+// читается один раз на элемент (вместо sgemm + SumColumnsKernel).
+__global__ void HiddenGradKernel(float *gw1, float *gb1, const float *dpre,
+                                 const float *x, int n) {
+  const int j = threadIdx.x;
+  if (j < kHiddenDim) {
+    float acc_w = 0.0f;
+    float acc_b = 0.0f;
+    for (int i = 0; i < n; ++i) {
+      const float d = dpre[i * kHiddenDim + j];
+      acc_w += x[i] * d;
+      acc_b += d;
+    }
+    gw1[j] = acc_w;
+    gb1[j] = acc_b;
   }
 }
 
@@ -270,14 +290,10 @@ int Backward(const Network &net, const Batch &batch) {
   const int blocks = (n + kThreads - 1) / kThreads;
   DyKernel<<<blocks, kThreads>>>(net.dy.Get(), net.pred.Get(), batch.y, n);
 
-  // Слой выхода: dW2[j] = sum_i dy[i]*h[i*16+j]. Та же sgemm-раскладка,
-  // что и в Forward, но «развёрнутая»: C (16 x 1) = A (16 x n) * B (n x 1),
-  // где A = h (столбец c — пример c), B = dy.
-  CUBLAS_CHECK(cublasSgemm(net.cublas, CUBLAS_OP_N, CUBLAS_OP_N, kHiddenDim, 1,
-                           n, &alpha, net.h.Get(), kHiddenDim, net.dy.Get(), n,
-                           &beta, net.grad_out.w.Get(), kHiddenDim));
-  // db2 = sum_i dy[i] — сумма одного столбца dy.
-  SumColumnsKernel<<<1, kThreads>>>(net.grad_out.b.Get(), net.dy.Get(), n, 1);
+  // Градиенты выходного слоя: gw2 и gb2 одним Reduce-запуском
+  // (вместо sgemm + SumColumnsKernel).
+  OutGradKernel<<<1, kThreads>>>(net.grad_out.w.Get(), net.grad_out.b.Get(),
+                                 net.h.Get(), net.dy.Get(), n);
 
   // dh[i*16+j] = dy[i]*w2[j] — градиент обратно в скрытый слой (Map).
   const int hidden_blocks = (n * kHiddenDim + kThreads - 1) / kThreads;
@@ -293,14 +309,11 @@ int Backward(const Network &net, const Batch &batch) {
                                       net.tensor, net.pre.Get(), &beta,
                                       net.tensor, net.dpre.Get()));
 
-  // Слой скрытый: dW1[j] = sum_i dpre[i*16+j]*x[i] — та же раскладка,
-  // что и dW2, только A = dpre и B = x.
-  CUBLAS_CHECK(cublasSgemm(net.cublas, CUBLAS_OP_N, CUBLAS_OP_N, kHiddenDim, 1,
-                           n, &alpha, net.dpre.Get(), kHiddenDim, batch.x, n,
-                           &beta, net.grad_hidden.w.Get(), kHiddenDim));
-  // db1[j] = sum_i dpre[i*16+j] — 16 столбцов dpre.
-  SumColumnsKernel<<<1, kThreads>>>(net.grad_hidden.b.Get(), net.dpre.Get(), n,
-                                    kHiddenDim);
+  // Градиенты скрытого слоя: gw1 и gb1 одним Reduce-запуском
+  // (вместо sgemm + SumColumnsKernel).
+  HiddenGradKernel<<<1, kThreads>>>(net.grad_hidden.w.Get(),
+                                    net.grad_hidden.b.Get(), net.dpre.Get(),
+                                    batch.x, n);
 
   CUDA_CHECK(cudaGetLastError());
   return 0;
