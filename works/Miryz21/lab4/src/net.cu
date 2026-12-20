@@ -129,12 +129,11 @@ __global__ void AddBiasKernel(float *data, const float *bias, int n,
   }
 }
 
-// Запуск AddBiasKernel: 1D-сетка из 256-поточных блоков (стиль лекций);
-// число блоков округляется вверх до целого.
+// Запуск AddBiasKernel: 1D-сетка из блоков по kThreads потоков (стиль
+// лекций); число блоков округляется вверх до целого.
 void AddBias(float *data, const float *bias, int n, int bias_count) {
-  constexpr int threads = 256;
-  const int blocks = (n + threads - 1) / threads;
-  AddBiasKernel<<<blocks, threads>>>(data, bias, n, bias_count);
+  const int blocks = (n + kThreads - 1) / kThreads;
+  AddBiasKernel<<<blocks, kThreads>>>(data, bias, n, bias_count);
 }
 
 }  // namespace
@@ -213,7 +212,7 @@ __global__ void SumColumnsKernel(float *out, const float *in, int rows,
 // затем дерево по shared memory; поток 0 делит на n (среднее по батчу).
 __global__ void MseKernel(float *d_loss, const float *pred, const float *y,
                           int n) {
-  __shared__ float tile[256];
+  __shared__ float tile[kThreads];
   const int tid = threadIdx.x;
   float acc = 0.0f;
   for (int i = tid; i < n; i += blockDim.x) {
@@ -257,7 +256,7 @@ __global__ void SgdKernel(float *w1, float *b1, float *w2, float *b2,
 
 int Loss(const Network &net, const Batch &batch, float *d_loss) {
   // Предусловие: batch.y != nullptr — Loss вызывается только на обучении.
-  MseKernel<<<1, 256>>>(d_loss, net.pred.Get(), batch.y, batch.size);
+  MseKernel<<<1, kThreads>>>(d_loss, net.pred.Get(), batch.y, batch.size);
   CUDA_CHECK(cudaGetLastError());
   return 0;
 }
@@ -268,9 +267,8 @@ int Backward(const Network &net, const Batch &batch) {
   const float beta = 0.0f;
 
   // dy = 2*(pred-y)/n — градиент средней MSE по выходу (Map).
-  constexpr int threads = 256;
-  const int blocks = (n + threads - 1) / threads;
-  DyKernel<<<blocks, threads>>>(net.dy.Get(), net.pred.Get(), batch.y, n);
+  const int blocks = (n + kThreads - 1) / kThreads;
+  DyKernel<<<blocks, kThreads>>>(net.dy.Get(), net.pred.Get(), batch.y, n);
 
   // Слой выхода: dW2[j] = sum_i dy[i]*h[i*16+j]. Та же sgemm-раскладка,
   // что и в Forward, но «развёрнутая»: C (16 x 1) = A (16 x n) * B (n x 1),
@@ -279,12 +277,12 @@ int Backward(const Network &net, const Batch &batch) {
                            n, &alpha, net.h.Get(), kHiddenDim, net.dy.Get(), n,
                            &beta, net.grad_out.w.Get(), kHiddenDim));
   // db2 = sum_i dy[i] — сумма одного столбца dy.
-  SumColumnsKernel<<<1, threads>>>(net.grad_out.b.Get(), net.dy.Get(), n, 1);
+  SumColumnsKernel<<<1, kThreads>>>(net.grad_out.b.Get(), net.dy.Get(), n, 1);
 
   // dh[i*16+j] = dy[i]*w2[j] — градиент обратно в скрытый слой (Map).
-  const int hidden_blocks = (n * kHiddenDim + threads - 1) / threads;
-  DhKernel<<<hidden_blocks, threads>>>(net.dh.Get(), net.dy.Get(),
-                                       net.out.w.Get(), n);
+  const int hidden_blocks = (n * kHiddenDim + kThreads - 1) / kThreads;
+  DhKernel<<<hidden_blocks, kThreads>>>(net.dh.Get(), net.dy.Get(),
+                                        net.out.w.Get(), n);
 
   // dpre = dh * tanh'(pre) — backward cuDNN. Порядок аргументов отличается
   // от forward: сначала y (h), потом dy (dh), потом x (pre), в конце dx (dpre).
@@ -301,22 +299,20 @@ int Backward(const Network &net, const Batch &batch) {
                            n, &alpha, net.dpre.Get(), kHiddenDim, batch.x, n,
                            &beta, net.grad_hidden.w.Get(), kHiddenDim));
   // db1[j] = sum_i dpre[i*16+j] — 16 столбцов dpre.
-  SumColumnsKernel<<<1, threads>>>(net.grad_hidden.b.Get(), net.dpre.Get(), n,
-                                   kHiddenDim);
+  SumColumnsKernel<<<1, kThreads>>>(net.grad_hidden.b.Get(), net.dpre.Get(), n,
+                                    kHiddenDim);
 
   CUDA_CHECK(cudaGetLastError());
   return 0;
 }
 
 int SgdStep(Network &net, float lr) {
-  // Все 49 параметров за один запуск: один блок, потоков ровно столько,
+  // Все параметры за один запуск: один блок, потоков ровно столько,
   // сколько параметров (хвостовой варп недогружен — это неважно).
-  constexpr int total = kInputDim * kHiddenDim + kHiddenDim +
-                        kHiddenDim * kOutputDim + kOutputDim;
-  SgdKernel<<<1, total>>>(net.hidden.w.Get(), net.hidden.b.Get(),
-                          net.out.w.Get(), net.out.b.Get(),
-                          net.grad_hidden.w.Get(), net.grad_hidden.b.Get(),
-                          net.grad_out.w.Get(), net.grad_out.b.Get(), lr);
+  SgdKernel<<<1, kParamCount>>>(
+      net.hidden.w.Get(), net.hidden.b.Get(), net.out.w.Get(), net.out.b.Get(),
+      net.grad_hidden.w.Get(), net.grad_hidden.b.Get(), net.grad_out.w.Get(),
+      net.grad_out.b.Get(), lr);
   CUDA_CHECK(cudaGetLastError());
   return 0;
 }

@@ -15,6 +15,16 @@ constexpr int kInputDim = 1;
 constexpr int kHiddenDim = 16;
 constexpr int kOutputDim = 1;
 
+// Общее число параметров сети: 16 весов и 16 смещений скрытого слоя,
+// 16 весов и 1 смещение выходного. Единый источник истины для SgdStep
+// (конфигурация запуска ядра) и проверки размера чекпоинта.
+constexpr int kParamCount =
+    kInputDim * kHiddenDim + kHiddenDim + kHiddenDim * kOutputDim + kOutputDim;
+
+// Число потоков в блоке Map/Reduce-ядер (конвенция лекций). Shared-тайл
+// MseKernel масштабируется под это значение.
+constexpr int kThreads = 256;
+
 // Зерно для инициализации весов и тасовки мини-батчей. Зафиксировано для
 // воспроизводимости; std::mt19937 конструируется из этого значения в точках
 // использования.
