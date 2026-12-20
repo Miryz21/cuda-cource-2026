@@ -6,8 +6,8 @@
 сходимости), eval на val/test, затем три PNG в docs/images:
   - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
   - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
-  - loss_terrain.png — 3D-ландшафт функции потерь в 2D-срезе пространства
-    весов (PCA) + контуры с траекториями обучения.
+  - loss_terrain.png — 3D-срез функции потерь через центроид траекторий (PCA)
+    + проекция пространства весов: траектории, цвет точки — истинный log10 MSE.
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -198,21 +198,28 @@ def grid_loss(weights, x, y):
 
 
 def plot_terrain(solutions, x, y):
-    """G3: 2D PCA-срез пространства весов; поверхность log10 MSE, контуры
-    и траектории обучения (снимки весов каждые 10 эпох).
+    """G3: проекция пространства весов и срез функции потерь.
 
-    Веса 11 решений (10 seed'ов + прогон по умолчанию) центрируются, SVD
-    даёт оси PC1/PC2; сетка ±2.5σ вокруг центроида отображается обратно
-    в 49 мер (усечённое обратное PCA), функция потерь считается по точкам
-    обучающей выборки. Траектория каждого решения — проекция его снимков
-    весов (от инициализации до финала) в те же координаты.
+    Базис: PCA по объединению снимков весов (--log-weights) всех прогонов;
+    top-2 оси ковариации траекторий совпадают с направлениями спуска обучения
+    (Goodfellow et al., 2015), поэтому траектории идут вдоль осей. 3D-панель —
+    срез функции потерь через центроид траекторий вдоль PC1/PC2 (срез по
+    выбранным направлениям, Li et al., 2018); реконструкция усечённая,
+    абсолютные значения поля завышены. 2D-панель — нейтральная проекция:
+    траектории обучения и финальные точки, цвет которых — истинный log10 MSE
+    по всем 49 мерам; точки не спорят с полем среза.
     """
     wmat = np.array([s["weights"] for s in solutions])
-    center = wmat.mean(axis=0)
-    _, sv, vt = np.linalg.svd(wmat - center, full_matrices=False)
+    traj_all = np.vstack(
+        [np.array([w for _, w in s["traj"]]) for s in solutions])
+    center = traj_all.mean(axis=0)
+    _, sv, vt = np.linalg.svd(traj_all - center, full_matrices=False)
     explained = sv**2 / (sv**2).sum()
     coords = (wmat - center) @ vt[:2].T
-    lim = 2.5 * coords.std(axis=0)
+    proj_all = (traj_all - center) @ vt[:2].T
+    true_log10 = np.log10(np.maximum(grid_loss(wmat, x, y), 1e-10))
+
+    lim = 2.5 * proj_all.std(axis=0)
     p1 = np.linspace(-lim[0], lim[0], GRID)
     p2 = np.linspace(-lim[1], lim[1], GRID)
     g1, g2 = np.meshgrid(p1, p2)
@@ -229,39 +236,38 @@ def plot_terrain(solutions, x, y):
     ax3d.set_box_aspect((1.0, 1.0, 0.5))  # сжать по Z: наклон меньше 'режет'
     ax3d.set_xlabel("PC1")
     ax3d.set_ylabel("PC2")
-    ax3d.set_zlabel("log10 MSE (обучающая выборка)")
+    ax3d.set_zlabel("log10 MSE (срез, обучающая выборка)")
     ax3d.set_title(
-        f"Ландшафт функции потерь: PCA {explained[0]:.0%}+"
-        f"{explained[1]:.0%} дисперсии"
+        f"Срез функции потерь через центроид траекторий\n"
+        f"PCA {explained[0]:.0%}+{explained[1]:.0%} дисперсии",
+        fontsize=10,
     )
     ax2d = fig.add_subplot(1, 2, 2)
-    cs = ax2d.contourf(g1, g2, loss, levels=20, cmap="viridis")
-    fig.colorbar(cs, ax=ax2d, label="log10 MSE (обучающая выборка)")
-    for s, (c1, c2) in zip(solutions, coords):
+    for s in solutions:
         # Траектория: проекция всех снимков весов (инициализация -> финал).
         traj = (np.array([w for _, w in s["traj"]]) - center) @ vt[:2].T
         is_default = s["seed"] is None
         ax2d.plot(traj[:, 0], traj[:, 1],
                   color="tab:red" if is_default else "gray",
                   lw=1.6 if is_default else 0.7,
-                  alpha=0.9 if is_default else 0.4, zorder=3)
-        # Финал: красный кружок по умолчанию, белый — seed'ы (без звезды).
-        ax2d.plot(c1, c2, "o", color="tab:red" if is_default else "white",
-                  markersize=8 if is_default else 6,
-                  markeredgecolor="darkred" if is_default else "black",
-                  markeredgewidth=0.8, zorder=4)
-        ax2d.annotate("42" if is_default else str(s["seed"]), (c1, c2),
-                      textcoords="offset points", xytext=(6, 6),
-                      fontsize=9 if is_default else 8,
-                      color="tab:red" if is_default else "black")
+                  alpha=0.9 if is_default else 0.45, zorder=2)
+    # Финалы: цвет — истинный log10 MSE (полные 49 мер), а не поле среза.
+    sc = ax2d.scatter(coords[:, 0], coords[:, 1], c=true_log10,
+                      cmap="viridis", s=70, zorder=3, edgecolors="black",
+                      linewidths=0.8)
+    for s, (c1, c2) in zip(solutions, coords):
+        ax2d.annotate("42" if s["seed"] is None else str(s["seed"]), (c1, c2),
+                      textcoords="offset points", xytext=(7, 7), fontsize=8)
+    fig.colorbar(sc, ax=ax2d, label="log10 MSE (истинный, обучающая выборка)")
     ax2d.set_xlabel("PC1")
     ax2d.set_ylabel("PC2")
-    ax2d.set_title("Контуры и траектории обучения (инициализация -> финал)")
+    ax2d.set_title("Проекция на PC1/PC2: траектории; цвет точки — "
+                   "истинный log10 MSE")
     ax2d.legend(handles=[
         Line2D([], [], color="gray", lw=0.7, alpha=0.6,
                label="траектории seed 1–10"),
         Line2D([], [], color="tab:red", lw=1.6,
-               label="по умолчанию (seed 42)"),
+               label="прогон по умолчанию (seed 42)"),
     ], loc="lower left", fontsize=8)
     fig.tight_layout()
     path = IMAGES / "loss_terrain.png"
