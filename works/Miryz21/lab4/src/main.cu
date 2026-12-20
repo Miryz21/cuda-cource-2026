@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -31,7 +32,11 @@ struct Options {
   std::string output;
   std::string mode = "eval";  // eval — режим по умолчанию (контракт CLI)
   TrainConfig config;  // параметры обучения; --seed правит config.seed
+  bool log_weights = false;  // снимки весов в stdout (отчёт; по умолчанию выкл)
 };
+
+// Период логирования MSE (в эпохах); финальный лог печатается всегда.
+constexpr int kLogEpochs = 10;
 
 // Справка: аргументы, режимы, форматы, seed по умолчанию, коды возврата.
 void PrintHelp() {
@@ -52,6 +57,9 @@ void PrintHelp() {
       << "--seed N — зерно для инициализации весов и тасовки батчей "
          "(по умолчанию "
       << kDefaultSeed << ").\n"
+      << "--log-weights — диагностика для отчёта: снимок весов каждые "
+      << kLogEpochs << " эпох и финальный\n"
+      << "          ('W <эпоха> v0 ... v48'); по умолчанию выкл.\n"
       << "Отсутствующий или пустой чекпоинт — ошибка входных данных (код 2).\n"
       << "Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные "
          "аргументы или вход.\n";
@@ -63,6 +71,10 @@ int ParseOneArg(int &i, int argc, char **argv, Options &opt) {
   const std::string flag = argv[i];
   if (flag == "--help") {
     return 3;
+  }
+  if (flag == "--log-weights") {
+    opt.log_weights = true;
+    return 0;
   }
   const bool need_value = flag == "--input" || flag == "--output" ||
                           flag == "--mode" || flag == "--seed";
@@ -115,9 +127,6 @@ int ParseArgs(int argc, char **argv, Options &opt) {
   }
   return 0;
 }
-
-// Период логирования MSE (в эпохах); финальный лог печатается всегда.
-constexpr int kLogEpochs = 10;
 
 // Путь чекпоинта: model.ckpt в каталоге входного файла (строка 55 задания).
 std::string CheckpointPath(const std::string &input) {
@@ -231,6 +240,31 @@ void LogEpoch(int epoch, int total, double mse) {
   std::cout << "Эпоха " << epoch << "/" << total << ": MSE=" << mse << "\n";
 }
 
+// Снимок весов для отчёта: строка 'W <tag> v0 ... v48' (порядок сегментов
+// SgdKernel). D2H-копия синхронизирует GPU — вызывается только при
+// --log-weights, в штатном режиме цикл обучения не трогает. Ошибку печати
+// CUDA_CHECK_VOID сам: деструкторный паттерн common.cuh, код не нужен.
+void LogWeights(const Network &net, int tag) {
+  std::vector<float> w(kParamCount);
+  CUDA_CHECK_VOID(cudaMemcpy(w.data(), net.hidden.w.Get(),
+                             kInputDim * kHiddenDim * sizeof(float),
+                             cudaMemcpyDeviceToHost));
+  CUDA_CHECK_VOID(cudaMemcpy(w.data() + kInputDim * kHiddenDim,
+                             net.hidden.b.Get(), kHiddenDim * sizeof(float),
+                             cudaMemcpyDeviceToHost));
+  CUDA_CHECK_VOID(cudaMemcpy(
+      w.data() + kInputDim * kHiddenDim + kHiddenDim, net.out.w.Get(),
+      kHiddenDim * kOutputDim * sizeof(float), cudaMemcpyDeviceToHost));
+  CUDA_CHECK_VOID(cudaMemcpy(w.data() + kParamCount - kOutputDim,
+                             net.out.b.Get(), kOutputDim * sizeof(float),
+                             cudaMemcpyDeviceToHost));
+  std::printf("W %d", tag);
+  for (float v : w) {
+    std::printf(" %.9e", v);
+  }
+  std::printf("\n");
+}
+
 // Обучение: загрузка датасета, инициализация весов, цикл эпох с тасовкой
 // батчей (mt19937 от seed), на каждый батч Forward->Backward->SgdStep
 // (хвостовой батч — фактический размер из GetBatch), лог, чекпоинт
@@ -253,6 +287,11 @@ int RunTrain(const Options &opt) {
   std::iota(order.begin(), order.end(), 0);
   std::mt19937 gen(cfg.seed);
   for (int epoch = 1; epoch <= cfg.epochs; ++epoch) {
+    // Состояние весов перед обновлениями эпохи; срез каждые kLogEpochs эпох
+    // (срез эпохи 1 — инициализация: точка старта пути на ландшафте).
+    if (opt.log_weights && (epoch - 1) % kLogEpochs == 0) {
+      LogWeights(net, epoch);
+    }
     std::shuffle(order.begin(), order.end(), gen);
     for (const int idx : order) {
       const Batch batch = GetBatch(ds, idx, cfg.batch_size);
@@ -268,6 +307,10 @@ int RunTrain(const Options &opt) {
       }
       LogEpoch(epoch, cfg.epochs, mse);
     }
+  }
+  // Финальное состояние весов (после последнего обновления).
+  if (opt.log_weights) {
+    LogWeights(net, cfg.epochs);
   }
   return SaveCheckpoint(net, opt.output);
 }
