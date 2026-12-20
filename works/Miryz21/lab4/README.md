@@ -356,7 +356,7 @@ cmake --build build --target submission
 export LD_LIBRARY_PATH=<префикс cuDNN>/lib:$LD_LIBRARY_PATH
 ./build/submission --mode train --input data/train.txt --output data/model.ckpt
 ./build/submission --input data/test.txt --output predictions.txt
-python3 tests/check_mse.py data/test.txt predictions.txt   # порог 20% константы
+python3 tests/check_mse.py data/train.txt data/test.txt predictions.txt  # порог 20% константы
 # тесты и сверки
 CUDNN_ROOT=<префикс cuDNN> NVCC=/usr/local/cuda/bin/nvcc tests/run_tests.sh
 python3 tests/test_torch_ref.py

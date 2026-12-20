@@ -11,30 +11,30 @@
 #include <cstdint>
 
 // Архитектура сети, фиксирована заданием: 1 -> 16 -> 1.
-constexpr int kInputDim = 1;
-constexpr int kHiddenDim = 16;
-constexpr int kOutputDim = 1;
+constexpr int input_dim = 1;
+constexpr int hidden_dim = 16;
+constexpr int output_dim = 1;
 
 // Общее число параметров сети: 16 весов и 16 смещений скрытого слоя,
 // 16 весов и 1 смещение выходного. Единый источник истины для SgdStep
 // (конфигурация запуска ядра) и проверки размера чекпоинта.
-constexpr int kParamCount =
-    kInputDim * kHiddenDim + kHiddenDim + kHiddenDim * kOutputDim + kOutputDim;
+constexpr int param_count =
+    input_dim * hidden_dim + hidden_dim + hidden_dim * output_dim + output_dim;
 
 // Число потоков в блоке Map/Reduce-ядер (конвенция лекций). Shared-тайл
 // MseKernel масштабируется под это значение.
-constexpr int kThreads = 256;
+constexpr int threads = 256;
 
 // Зерно для инициализации весов и тасовки мини-батчей. Зафиксировано для
 // воспроизводимости; std::mt19937 конструируется из этого значения в точках
 // использования.
-constexpr std::uint32_t kDefaultSeed = 42;
+constexpr std::uint32_t default_seed = 42;
 
 // Параметры обучения. Значения подобраны на val-сплите (таблица подбора —
 // в README): lr уменьшен против стартового 0.05 (шумовой пол SGD), эпохи
 // увеличены против стартовых 500 (недообучение за 500 эпох).
 struct TrainConfig {
-  std::uint32_t seed = kDefaultSeed;  // зерно ГСЧ (инициализация + тасовка)
+  std::uint32_t seed = default_seed;  // зерно ГСЧ (инициализация + тасовка)
   float learning_rate = 0.01f;  // шаг SGD
   int epochs = 1000;  // число проходов по обучающей выборке
   int batch_size = 64;  // размер мини-батча

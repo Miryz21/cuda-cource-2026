@@ -21,8 +21,8 @@ import subprocess
 import sys
 import tempfile
 
-import numpy as np
 import matplotlib
+import numpy as np
 
 matplotlib.use("Agg")  # без GUI: запись PNG в файл
 import matplotlib.pyplot as plt
@@ -31,9 +31,7 @@ import matplotlib.pyplot as plt
 _CUDNN = os.environ.get("CUDNN_ROOT", "")
 if _CUDNN:
     _lib = os.path.join(_CUDNN, "lib")
-    os.environ["LD_LIBRARY_PATH"] = _lib + os.pathsep + os.environ.get(
-        "LD_LIBRARY_PATH", ""
-    )
+    os.environ["LD_LIBRARY_PATH"] = _lib + os.pathsep + os.environ.get("LD_LIBRARY_PATH", "")
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent  # works/Miryz21/lab4
 BIN = ROOT / "build" / "submission"
@@ -41,15 +39,14 @@ DATA = ROOT / "data"
 IMAGES = ROOT / "docs" / "images"
 
 SEEDS = list(range(1, 11))  # ансамбль сходимости; прогон по умолчанию отдельно
-K_PARAM = 49  # float'ов в чекпоинте (kParamCount в config.h)
+K_PARAM = 49  # float'ов в чекпоинте (param_count в config.h)
 
 
 def run(args):
     """Запустить бинарник сдачи; вернуть stdout (при rc != 0 — ошибка)."""
     result = subprocess.run([str(BIN), *args], capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"{BIN} {' '.join(args)}: rc={result.returncode}\n"
-                           f"{result.stderr}")
+        raise RuntimeError(f"{BIN} {' '.join(args)}: rc={result.returncode}\n{result.stderr}")
     return result.stdout
 
 
@@ -78,21 +75,25 @@ def train_and_eval(seed, workdir):
     Возвращает: кривую лога, MSE val/test, веса чекпоинта,
     предсказания на тесте.
     """
-    train_args = ["--mode", "train",
-                  "--input", str(DATA / "train.txt"),
-                  "--output", str(workdir / "model.ckpt")]
+    train_args = [
+        "--mode",
+        "train",
+        "--input",
+        str(DATA / "train.txt"),
+        "--output",
+        str(workdir / "model.ckpt"),
+    ]
     if seed is not None:
         train_args[2:2] = ["--seed", str(seed)]
     log = run(train_args)
-    curve = [(int(m[0]), float(m[1]))
-             for m in re.findall(r"Эпоха (\d+)/\d+: MSE=([-+0-9.eE]+)", log)]
+    curve = [
+        (int(m[0]), float(m[1])) for m in re.findall(r"Эпоха (\d+)/\d+: MSE=([-+0-9.eE]+)", log)
+    ]
     # eval читает model.ckpt из каталога --input: кладём x рядом с чекпоинтом.
     shutil.copy(DATA / "val.txt", workdir / "val.txt")
     shutil.copy(DATA / "test.txt", workdir / "test.txt")
-    run(["--input", str(workdir / "val.txt"),
-         "--output", str(workdir / "pred_val.txt")])
-    run(["--input", str(workdir / "test.txt"),
-         "--output", str(workdir / "pred_test.txt")])
+    run(["--input", str(workdir / "val.txt"), "--output", str(workdir / "pred_val.txt")])
+    run(["--input", str(workdir / "test.txt"), "--output", str(workdir / "pred_test.txt")])
     with open(workdir / "model.ckpt", "rb") as f:
         blob = f.read()
     if len(blob) != 4 * K_PARAM:
@@ -115,18 +116,25 @@ def plot_convergence(results, default):
     std = curves.std(axis=0)
     fig, ax = plt.subplots(figsize=(8, 5), dpi=150)
     for r in results:
-        ax.plot(epochs, [m for _, m in r["curve"]], color="gray", alpha=0.30,
-                lw=1)
-    ax.fill_between(epochs, np.maximum(mean - std, 1e-6), mean + std,
-                    color="tab:blue", alpha=0.15,
-                    label="средняя ± разброс (10 seed'ов)")
-    ax.plot(epochs, mean, color="tab:blue", lw=1.5,
-            label="средняя по 10 seed'ам")
+        ax.plot(epochs, [m for _, m in r["curve"]], color="gray", alpha=0.30, lw=1)
+    ax.fill_between(
+        epochs,
+        np.maximum(mean - std, 1e-6),
+        mean + std,
+        color="tab:blue",
+        alpha=0.15,
+        label="средняя ± разброс (10 seed'ов)",
+    )
+    ax.plot(epochs, mean, color="tab:blue", lw=1.5, label="средняя по 10 seed'ам")
     d_epochs = [e for e, _ in default["curve"]]
     d_mse = [m for _, m in default["curve"]]
-    ax.plot(d_epochs, d_mse, color="tab:red", lw=2,
-            label=f"по умолчанию (seed 42): MSE на тесте="
-                  f"{default['test_mse']:.5f}")
+    ax.plot(
+        d_epochs,
+        d_mse,
+        color="tab:red",
+        lw=2,
+        label=f"по умолчанию (seed 42): MSE на тесте={default['test_mse']:.5f}",
+    )
     ax.set_yscale("log")
     ax.set_xlabel("Эпоха")
     ax.set_ylabel("MSE на обучающей выборке (точка каждые 10 эпох)")
@@ -150,11 +158,20 @@ def plot_predictions(default, const_mse):
     r2 = 1.0 - default["test_mse"] / const_mse
     fig, ax = plt.subplots(figsize=(8, 5), dpi=150)
     ax.plot(xs, sin, "k--", lw=1.5, label="sin(x)")
-    ax.plot(xs, pred, color="tab:blue", lw=1.5,
-            label=f"предсказания (seed 42): MSE={default['test_mse']:.5f}, "
-                  f"R²={r2:.3f}")
-    ax.scatter([xs[i] for i in worst], [pred[i] for i in worst],
-               color="tab:red", zorder=5, label="худшие точки (края ±π)")
+    ax.plot(
+        xs,
+        pred,
+        color="tab:blue",
+        lw=1.5,
+        label=f"предсказания (seed 42): MSE={default['test_mse']:.5f}, R²={r2:.3f}",
+    )
+    ax.scatter(
+        [xs[i] for i in worst],
+        [pred[i] for i in worst],
+        color="tab:red",
+        zorder=5,
+        label="худшие точки (края ±π)",
+    )
     ax.set_xlabel("x")
     ax.set_ylabel("y")
     ax.set_title("Качество на тестовой выборке: предсказания против sin(x)")
@@ -183,13 +200,16 @@ def main():
             work = tmpdir / f"s{seed}"
             work.mkdir()
             results.append(train_and_eval(seed, work))
-            print(f"seed {seed:>2}: val={results[-1]['val_mse']:.6f} "
-                  f"test={results[-1]['test_mse']:.6f}")
+            print(
+                f"seed {seed:>2}: val={results[-1]['val_mse']:.6f} "
+                f"test={results[-1]['test_mse']:.6f}"
+            )
         default_work = tmpdir / "default"
         default_work.mkdir()
         default = train_and_eval(None, default_work)
-        print(f"по умолчанию (seed 42): val={default['val_mse']:.6f} "
-              f"test={default['test_mse']:.6f}")
+        print(
+            f"по умолчанию (seed 42): val={default['val_mse']:.6f} test={default['test_mse']:.6f}"
+        )
 
         # Константный прогноз по обучающим y (эталон сравнения, строка 32).
         c = sum(p[1] for p in train) / len(train)

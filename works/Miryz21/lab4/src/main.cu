@@ -2,7 +2,7 @@
 //
 // Разбор аргументов (--input/--output/--mode/--seed/--help) и диспетч по
 // режимам. train: mini-batch SGD с тасовкой батчей, лог MSE каждые
-// kLogEpochs эпох и финальный, чекпоинт (kParamCount float'ов, бинарно)
+// log_epochs эпох и финальный, чекпоинт (param_count float'ов, бинарно)
 // в --output. eval: model.ckpt из каталога --input, предсказания
 // в --output. Коды возврата: 0 — успех, 1 — ошибка выполнения или записи
 // результата, 2 — неверные аргументы или вход.
@@ -35,7 +35,7 @@ struct Options {
 };
 
 // Период логирования MSE (в эпохах); финальный лог печатается всегда.
-constexpr int kLogEpochs = 10;
+constexpr int log_epochs = 10;
 
 // Справка: аргументы, режимы, форматы, seed по умолчанию, коды возврата.
 void PrintHelp() {
@@ -55,7 +55,7 @@ void PrintHelp() {
       << "          (по одному конечному числу на строку в порядке входа).\n"
       << "--seed N — зерно для инициализации весов и тасовки батчей "
          "(по умолчанию "
-      << kDefaultSeed << ").\n"
+      << default_seed << ").\n"
       << "Отсутствующий или пустой чекпоинт — ошибка входных данных (код 2).\n"
       << "Коды возврата: 0 — успех, 1 — ошибка выполнения, 2 — неверные "
          "аргументы или вход.\n";
@@ -125,11 +125,11 @@ std::string CheckpointPath(const std::string &input) {
   return (std::filesystem::path(input).parent_path() / "model.ckpt").string();
 }
 
-// Контроль: суммарный размер сегментов должен равняться kParamCount.
-static_assert(kInputDim * kHiddenDim + kHiddenDim + kHiddenDim * kOutputDim +
-                      kOutputDim ==
-                  kParamCount,
-              "размеры сегментов должны соответствовать kParamCount");
+// Контроль: суммарный размер сегментов должен равняться param_count.
+static_assert(input_dim * hidden_dim + hidden_dim + hidden_dim * output_dim +
+                      output_dim ==
+                  param_count,
+              "размеры сегментов должны соответствовать param_count");
 
 // Перенос параметров между сетью и буфером: 4 сегмента в фиксированном
 // порядке (hidden.w, hidden.b, out.w, out.b). Порядок аргументов
@@ -138,8 +138,8 @@ static_assert(kInputDim * kHiddenDim + kHiddenDim + kHiddenDim * kOutputDim +
 // Код: 0 — успех, 1 — ошибка CUDA.
 int TransferParams(const Network &net, std::vector<float> &params,
                    cudaMemcpyKind kind) {
-  const int sizes[4] = {kInputDim * kHiddenDim, kHiddenDim,
-                        kHiddenDim * kOutputDim, kOutputDim};
+  const int sizes[4] = {input_dim * hidden_dim, hidden_dim,
+                        hidden_dim * output_dim, output_dim};
   float *bufs[4] = {net.hidden.w.Get(), net.hidden.b.Get(), net.out.w.Get(),
                     net.out.b.Get()};
   const bool h2d = kind == cudaMemcpyHostToDevice;
@@ -153,10 +153,10 @@ int TransferParams(const Network &net, std::vector<float> &params,
   return 0;
 }
 
-// Чекпоинт: kParamCount float'ов бинарно (196 байт < 1 МиБ), фиксированный
+// Чекпоинт: param_count float'ов бинарно (196 байт < 1 МиБ), фиксированный
 // порядок сегментов. Запись: open -> write -> close -> проверка (flush).
 int SaveCheckpoint(const Network &net, const std::string &path) {
-  std::vector<float> params(kParamCount);
+  std::vector<float> params(param_count);
   if (TransferParams(net, params, cudaMemcpyDeviceToHost) != 0) {
     return 1;
   }
@@ -176,13 +176,13 @@ int SaveCheckpoint(const Network &net, const std::string &path) {
 }
 
 // Загрузка чекпоинта в сеть. Код: 0 — успех; 2 — файл отсутствует, пуст
-// или не ровно kParamCount float'ов (ошибка входных данных); 1 — ошибка CUDA.
+// или не ровно param_count float'ов (ошибка входных данных); 1 — ошибка CUDA.
 int LoadCheckpoint(Network &net, const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     return 2;
   }
-  std::vector<float> params(kParamCount);
+  std::vector<float> params(param_count);
   in.read(reinterpret_cast<char *>(params.data()),
           static_cast<std::streamsize>(params.size() * sizeof(float)));
   // Ровно 196 байт: обрыв (failbit) или лишние байты (чужой файл) — отказ.
@@ -223,7 +223,7 @@ void PrintTrainStart(int count, const TrainConfig &cfg,
             << " (" << BatchCount(count, cfg.batch_size)
             << " батчей на эпоху), эпох " << cfg.epochs << ", lr "
             << cfg.learning_rate << ", seed " << cfg.seed << "\n"
-            << "Лог MSE каждые " << kLogEpochs
+            << "Лог MSE каждые " << log_epochs
             << " эпох; чекпоинт: " << ckpt_path << "\n";
 }
 
@@ -262,7 +262,7 @@ int RunTrain(const Options &opt) {
         return 1;
       }
     }
-    if (epoch % kLogEpochs == 0 || epoch == cfg.epochs) {
+    if (epoch % log_epochs == 0 || epoch == cfg.epochs) {
       double mse = 0.0;
       if (EpochMse(net, ds, cfg.batch_size, &mse) != 0) {
         return 1;
@@ -273,9 +273,48 @@ int RunTrain(const Options &opt) {
   return SaveCheckpoint(net, opt.output);
 }
 
+// Один Forward по всему датасету и предсказания на хост. Точка
+// синхронизации: D2H-копирование ждёт завершения Forward.
+int EvalPredict(const Network &net, const Dataset &ds,
+                std::vector<float> *pred) {
+  const Batch all{ds.x.Get(), nullptr, ds.count};
+  if (Forward(net, all) != 0) {
+    return 1;
+  }
+  pred->assign(static_cast<size_t>(ds.count), 0.0f);
+  CUDA_CHECK_R(cudaMemcpy(pred->data(), net.pred.Get(),
+                          ds.count * sizeof(float), cudaMemcpyDeviceToHost),
+               1);
+  return 0;
+}
+
+// Запись предсказаний: по одному конечному числу на строку в порядке
+// входа (строка 55 задания). Код: 0 — успех, 1 — ошибка открытия/записи
+// или неконечное предсказание.
+int WritePredictions(const std::string &path, const std::vector<float> &pred) {
+  std::ofstream out(path);
+  if (!out) {
+    std::cerr << "не удалось открыть файл предсказаний: " << path << "\n";
+    return 1;
+  }
+  out << std::setprecision(9);
+  for (size_t i = 0; i < pred.size(); ++i) {
+    if (!std::isfinite(pred[i])) {
+      std::cerr << "предсказание не конечно: строка " << (i + 1) << "\n";
+      return 1;
+    }
+    out << pred[i] << "\n";
+  }
+  out.close();  // flush; ошибки записи ловим проверкой ниже
+  if (!out) {
+    std::cerr << "ошибка записи предсказаний: " << path << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 // Eval: чтение x из --input, чекпоинт из его каталога, один Forward по
-// всему датасету, предсказания в --output: по одному конечному числу на
-// строку в порядке входа (строка 55 задания). Веса не меняются.
+// всему датасету, предсказания в --output. Веса не меняются.
 int RunEval(const Options &opt) {
   Dataset ds;
   if (!LoadEvalDataset(opt.input, ds)) {
@@ -294,34 +333,11 @@ int RunEval(const Options &opt) {
     }
     return loaded;
   }
-  const Batch all{ds.x.Get(), nullptr, ds.count};
-  if (Forward(net, all) != 0) {
+  std::vector<float> pred;
+  if (EvalPredict(net, ds, &pred) != 0) {
     return 1;
   }
-  std::vector<float> pred(static_cast<size_t>(ds.count));
-  // Точка синхронизации: D2H-копирование ждёт завершения Forward.
-  CUDA_CHECK_R(cudaMemcpy(pred.data(), net.pred.Get(), ds.count * sizeof(float),
-                          cudaMemcpyDeviceToHost),
-               1);
-  std::ofstream out(opt.output);
-  if (!out) {
-    std::cerr << "не удалось открыть файл предсказаний: " << opt.output << "\n";
-    return 1;
-  }
-  out << std::setprecision(9);
-  for (size_t i = 0; i < pred.size(); ++i) {
-    if (!std::isfinite(pred[i])) {
-      std::cerr << "предсказание не конечно: строка " << (i + 1) << "\n";
-      return 1;
-    }
-    out << pred[i] << "\n";
-  }
-  out.close();  // flush; ошибки записи ловим проверкой ниже
-  if (!out) {
-    std::cerr << "ошибка записи предсказаний: " << opt.output << "\n";
-    return 1;
-  }
-  return 0;
+  return WritePredictions(opt.output, pred);
 }
 
 }  // namespace

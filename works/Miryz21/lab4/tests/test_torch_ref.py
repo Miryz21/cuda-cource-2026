@@ -62,15 +62,17 @@ def main() -> int:
     # Один шаг SGD — та же формула, что в SgdKernel: w -= lr * gw.
     with torch.no_grad():
         params_after = torch.cat(
-            [w1 - lr * w1.grad, b1 - lr * b1.grad, w2 - lr * w2.grad,
-             b2 - lr * b2.grad]
+            [w1 - lr * w1.grad, b1 - lr * b1.grad, w2 - lr * w2.grad, b2 - lr * b2.grad]
         )
 
     checks = [
         ("forward (pred)", torch.tensor(dumps["pred"]), pred.detach()),
         ("loss", torch.tensor([dumps["loss"][0]]), loss.detach().reshape(1)),
-        ("градиенты (49)", torch.tensor(dumps["grads"]),
-         torch.cat([w1.grad, b1.grad, w2.grad, b2.grad])),
+        (
+            "градиенты (49)",
+            torch.tensor(dumps["grads"]),
+            torch.cat([w1.grad, b1.grad, w2.grad, b2.grad]),
+        ),
         ("веса после шага", torch.tensor(dumps["params_after"]), params_after),
     ]
     failures = 0
@@ -78,16 +80,17 @@ def main() -> int:
         err = (gpu - ref).abs().max().item()
         ok = err <= TORCH_TOL
         failures += int(not ok)
-        print(f"{name:<22} max_err={err:.3e}  tol={TORCH_TOL:.0e}  "
-              f"{'PASS' if ok else 'FAIL'}")
+        print(f"{name:<22} max_err={err:.3e}  tol={TORCH_TOL:.0e}  {'PASS' if ok else 'FAIL'}")
 
     # Строка 27: хотя бы один ненулевой градиент скрытого слоя (GPU и эталон).
     gw1_gpu = torch.tensor(dumps["grads"][0:16]).abs().max().item()
     gw1_ref = w1.grad.abs().max().item()
     ok = gw1_gpu > 0.0 and gw1_ref > 0.0
     failures += int(not ok)
-    print(f"{'ненулевой градиент скрытого':<22} max|gw1|: gpu={gw1_gpu:.3e} "
-          f"torch={gw1_ref:.3e}  {'PASS' if ok else 'FAIL'}")
+    print(
+        f"{'ненулевой градиент скрытого':<22} max|gw1|: gpu={gw1_gpu:.3e} "
+        f"torch={gw1_ref:.3e}  {'PASS' if ok else 'FAIL'}"
+    )
 
     print("\nВСЕ ТЕСТЫ PASSED" if failures == 0 else f"\nЕСТЬ FAIL: {failures}")
     return 0 if failures == 0 else 1

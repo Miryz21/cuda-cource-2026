@@ -25,16 +25,16 @@ namespace {
 // (common.cuh), поэтому код возврата здесь не требуется.
 void AllocBuffers(Network &net, int capacity) {
   // Размеры в float'ах: сколько элементов в буфере такой формы.
-  const int hidden_weights = kInputDim * kHiddenDim;  // скрытый слой: 1*16
-  const int out_weights = kHiddenDim * kOutputDim;  // выходной слой: 16*1
-  const int hidden_matrix = capacity * kHiddenDim;  // матрицы скрытого слоя
+  const int hidden_weights = input_dim * hidden_dim;  // скрытый слой: 1*16
+  const int out_weights = hidden_dim * output_dim;  // выходной слой: 16*1
+  const int hidden_matrix = capacity * hidden_dim;  // матрицы скрытого слоя
 
   // Веса и градиенты той же формы (Params = пара w+b).
-  net.hidden = Params{DeviceBuffer(hidden_weights), DeviceBuffer(kHiddenDim)};
+  net.hidden = Params{DeviceBuffer(hidden_weights), DeviceBuffer(hidden_dim)};
   net.grad_hidden =
-      Params{DeviceBuffer(hidden_weights), DeviceBuffer(kHiddenDim)};
-  net.out = Params{DeviceBuffer(out_weights), DeviceBuffer(kOutputDim)};
-  net.grad_out = Params{DeviceBuffer(out_weights), DeviceBuffer(kOutputDim)};
+      Params{DeviceBuffer(hidden_weights), DeviceBuffer(hidden_dim)};
+  net.out = Params{DeviceBuffer(out_weights), DeviceBuffer(output_dim)};
+  net.grad_out = Params{DeviceBuffer(out_weights), DeviceBuffer(output_dim)};
 
   // Промежуточные: pre/h/dh/dpre — матрицы скрытого слоя, pred/dy —
   // векторы выхода и его градиента (capacity элементов).
@@ -76,7 +76,7 @@ int Init(Network &net, int capacity) {
   // Начальная форма (N, 16, 1, 1); N перезадаётся в Forward/Backward
   // под фактический размер батча (хвостовой батч короче).
   CUDNN_CHECK(cudnnSetTensor4dDescriptor(net.tensor, CUDNN_TENSOR_NCHW,
-                                         CUDNN_DATA_FLOAT, capacity, kHiddenDim,
+                                         CUDNN_DATA_FLOAT, capacity, hidden_dim,
                                          1, 1));
   return 0;
 }
@@ -84,12 +84,12 @@ int Init(Network &net, int capacity) {
 int InitRandomWeights(Network &net, std::uint32_t seed) {
   // Xavier: std = sqrt(2/(fan_in+fan_out)); для 1->16 и 16->1 обоих
   // sqrt(2/17) — сеть симметрична. mt19937 на хосте: детерминирован по seed.
-  const float std_w = std::sqrt(2.0f / (kInputDim + kHiddenDim));
+  const float std_w = std::sqrt(2.0f / (input_dim + hidden_dim));
   std::mt19937 gen(seed);
   std::normal_distribution<float> dist(0.0f, std_w);
 
-  std::vector<float> w1(kInputDim * kHiddenDim);
-  std::vector<float> w2(kHiddenDim * kOutputDim);
+  std::vector<float> w1(input_dim * hidden_dim);
+  std::vector<float> w2(hidden_dim * output_dim);
   for (float &v : w1) {
     v = dist(gen);
   }
@@ -102,8 +102,8 @@ int InitRandomWeights(Network &net, std::uint32_t seed) {
   CUDA_CHECK(cudaMemcpy(net.out.w.Get(), w2.data(), w2.size() * sizeof(float),
                         cudaMemcpyHostToDevice));
   // Bias = 0: симметрию уже ломают случайные веса.
-  CUDA_CHECK(cudaMemset(net.hidden.b.Get(), 0, kHiddenDim * sizeof(float)));
-  CUDA_CHECK(cudaMemset(net.out.b.Get(), 0, kOutputDim * sizeof(float)));
+  CUDA_CHECK(cudaMemset(net.hidden.b.Get(), 0, hidden_dim * sizeof(float)));
+  CUDA_CHECK(cudaMemset(net.out.b.Get(), 0, output_dim * sizeof(float)));
   return 0;
 }
 namespace {
@@ -114,9 +114,9 @@ namespace {
 __global__ void PreKernel(float *pre, const float *x, const float *w1,
                           const float *b1, int n) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n * kHiddenDim) {
-    const int i = idx / kHiddenDim;
-    const int j = idx % kHiddenDim;
+  if (idx < n * hidden_dim) {
+    const int i = idx / hidden_dim;
+    const int j = idx % hidden_dim;
     pre[idx] = w1[j] * x[i] + b1[j];
   }
 }
@@ -130,8 +130,8 @@ __global__ void PredKernel(float *pred, const float *h, const float *w2,
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     float acc = b2[0];
-    for (int j = 0; j < kHiddenDim; ++j) {
-      acc += w2[j] * h[i * kHiddenDim + j];
+    for (int j = 0; j < hidden_dim; ++j) {
+      acc += w2[j] * h[i * hidden_dim + j];
     }
     pred[i] = acc;
   }
@@ -145,22 +145,22 @@ int Forward(const Network &net, const Batch &batch) {
   const float beta = 0.0f;  // beta = 0: результат перезаписывается
 
   // Скрытый слой: matmul и bias одним запуском.
-  const int pre_blocks = (n * kHiddenDim + kThreads - 1) / kThreads;
-  PreKernel<<<pre_blocks, kThreads>>>(
-      net.pre.Get(), batch.x, net.hidden.w.Get(), net.hidden.b.Get(), n);
+  const int pre_blocks = (n * hidden_dim + threads - 1) / threads;
+  PreKernel<<<pre_blocks, threads>>>(net.pre.Get(), batch.x, net.hidden.w.Get(),
+                                     net.hidden.b.Get(), n);
 
   // h = tanh(pre) — legacy API cuDNN. Число строк N дескриптора
   // перезадаётся: хвостовой батч короче capacity.
   CUDNN_CHECK(cudnnSetTensor4dDescriptor(
-      net.tensor, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, kHiddenDim, 1, 1));
+      net.tensor, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, hidden_dim, 1, 1));
   CUDNN_CHECK(cudnnActivationForward(net.cudnn, net.act, &alpha, net.tensor,
                                      net.pre.Get(), &beta, net.tensor,
                                      net.h.Get()));
 
   // Выходной слой: matmul и bias одним запуском.
-  const int pred_blocks = (n + kThreads - 1) / kThreads;
-  PredKernel<<<pred_blocks, kThreads>>>(net.pred.Get(), net.h.Get(),
-                                        net.out.w.Get(), net.out.b.Get(), n);
+  const int pred_blocks = (n + threads - 1) / threads;
+  PredKernel<<<pred_blocks, threads>>>(net.pred.Get(), net.h.Get(),
+                                       net.out.w.Get(), net.out.b.Get(), n);
 
   // Ошибки запуска ядер (конфигурация или ранние асинхронные) всплывают здесь.
   CUDA_CHECK(cudaGetLastError());
@@ -181,8 +181,8 @@ __global__ void DyKernel(float *dy, const float *pred, const float *y, int n) {
 // Map: градиент обратно в скрытый слой: dh[i*16+j] = dy[i] * w2[j].
 __global__ void DhKernel(float *dh, const float *dy, const float *w2, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n * kHiddenDim) {
-    dh[i] = dy[i / kHiddenDim] * w2[i % kHiddenDim];
+  if (i < n * hidden_dim) {
+    dh[i] = dy[i / hidden_dim] * w2[i % hidden_dim];
   }
 }
 
@@ -193,13 +193,13 @@ __global__ void DhKernel(float *dh, const float *dy, const float *w2, int n) {
 __global__ void OutGradKernel(float *gw2, float *gb2, const float *h,
                               const float *dy, int n) {
   const int j = threadIdx.x;
-  if (j < kHiddenDim) {
+  if (j < hidden_dim) {
     float acc = 0.0f;
     for (int i = 0; i < n; ++i) {
-      acc += dy[i] * h[i * kHiddenDim + j];
+      acc += dy[i] * h[i * hidden_dim + j];
     }
     gw2[j] = acc;
-  } else if (j == kHiddenDim) {  // bias выхода: одно значение
+  } else if (j == hidden_dim) {  // bias выхода: одно значение
     float acc = 0.0f;
     for (int i = 0; i < n; ++i) {
       acc += dy[i];
@@ -215,11 +215,11 @@ __global__ void OutGradKernel(float *gw2, float *gb2, const float *h,
 __global__ void HiddenGradKernel(float *gw1, float *gb1, const float *dpre,
                                  const float *x, int n) {
   const int j = threadIdx.x;
-  if (j < kHiddenDim) {
+  if (j < hidden_dim) {
     float acc_w = 0.0f;
     float acc_b = 0.0f;
     for (int i = 0; i < n; ++i) {
-      const float d = dpre[i * kHiddenDim + j];
+      const float d = dpre[i * hidden_dim + j];
       acc_w += x[i] * d;
       acc_b += d;
     }
@@ -232,7 +232,7 @@ __global__ void HiddenGradKernel(float *gw1, float *gb1, const float *dpre,
 // затем дерево по shared memory; поток 0 делит на n (среднее по батчу).
 __global__ void MseKernel(float *d_loss, const float *pred, const float *y,
                           int n) {
-  __shared__ float tile[kThreads];
+  __shared__ float tile[threads];
   const int tid = threadIdx.x;
   float acc = 0.0f;
   for (int i = tid; i < n; i += blockDim.x) {
@@ -258,16 +258,16 @@ __global__ void SgdKernel(float *w1, float *b1, float *w2, float *b2,
                           const float *g1, const float *g2, const float *g3,
                           const float *g4, float lr) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  const int off_b1 = kInputDim * kHiddenDim;            // 16
-  const int off_w2 = off_b1 + kHiddenDim;               // 32
-  const int off_b2 = off_w2 + kHiddenDim * kOutputDim;  // 48
+  const int off_b1 = input_dim * hidden_dim;            // 16
+  const int off_w2 = off_b1 + hidden_dim;               // 32
+  const int off_b2 = off_w2 + hidden_dim * output_dim;  // 48
   if (p < off_b1) {
     w1[p] -= lr * g1[p];
   } else if (p < off_w2) {
     b1[p - off_b1] -= lr * g2[p - off_b1];
   } else if (p < off_b2) {
     w2[p - off_w2] -= lr * g3[p - off_w2];
-  } else if (p < off_b2 + kOutputDim) {
+  } else if (p < off_b2 + output_dim) {
     b2[0] -= lr * g4[0];
   }
 }
@@ -276,7 +276,7 @@ __global__ void SgdKernel(float *w1, float *b1, float *w2, float *b2,
 
 int Loss(const Network &net, const Batch &batch, float *d_loss) {
   // Предусловие: batch.y != nullptr — Loss вызывается только на обучении.
-  MseKernel<<<1, kThreads>>>(d_loss, net.pred.Get(), batch.y, batch.size);
+  MseKernel<<<1, threads>>>(d_loss, net.pred.Get(), batch.y, batch.size);
   CUDA_CHECK(cudaGetLastError());
   return 0;
 }
@@ -287,23 +287,23 @@ int Backward(const Network &net, const Batch &batch) {
   const float beta = 0.0f;
 
   // dy = 2*(pred-y)/n — градиент средней MSE по выходу (Map).
-  const int blocks = (n + kThreads - 1) / kThreads;
-  DyKernel<<<blocks, kThreads>>>(net.dy.Get(), net.pred.Get(), batch.y, n);
+  const int blocks = (n + threads - 1) / threads;
+  DyKernel<<<blocks, threads>>>(net.dy.Get(), net.pred.Get(), batch.y, n);
 
   // Градиенты выходного слоя: gw2 и gb2 одним Reduce-запуском
   // (вместо sgemm + SumColumnsKernel).
-  OutGradKernel<<<1, kThreads>>>(net.grad_out.w.Get(), net.grad_out.b.Get(),
-                                 net.h.Get(), net.dy.Get(), n);
+  OutGradKernel<<<1, threads>>>(net.grad_out.w.Get(), net.grad_out.b.Get(),
+                                net.h.Get(), net.dy.Get(), n);
 
   // dh[i*16+j] = dy[i]*w2[j] — градиент обратно в скрытый слой (Map).
-  const int hidden_blocks = (n * kHiddenDim + kThreads - 1) / kThreads;
-  DhKernel<<<hidden_blocks, kThreads>>>(net.dh.Get(), net.dy.Get(),
-                                        net.out.w.Get(), n);
+  const int hidden_blocks = (n * hidden_dim + threads - 1) / threads;
+  DhKernel<<<hidden_blocks, threads>>>(net.dh.Get(), net.dy.Get(),
+                                       net.out.w.Get(), n);
 
   // dpre = dh * tanh'(pre) — backward cuDNN. Порядок аргументов отличается
   // от forward: сначала y (h), потом dy (dh), потом x (pre), в конце dx (dpre).
   CUDNN_CHECK(cudnnSetTensor4dDescriptor(
-      net.tensor, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, kHiddenDim, 1, 1));
+      net.tensor, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, hidden_dim, 1, 1));
   CUDNN_CHECK(cudnnActivationBackward(net.cudnn, net.act, &alpha, net.tensor,
                                       net.h.Get(), net.tensor, net.dh.Get(),
                                       net.tensor, net.pre.Get(), &beta,
@@ -311,9 +311,9 @@ int Backward(const Network &net, const Batch &batch) {
 
   // Градиенты скрытого слоя: gw1 и gb1 одним Reduce-запуском
   // (вместо sgemm + SumColumnsKernel).
-  HiddenGradKernel<<<1, kThreads>>>(net.grad_hidden.w.Get(),
-                                    net.grad_hidden.b.Get(), net.dpre.Get(),
-                                    batch.x, n);
+  HiddenGradKernel<<<1, threads>>>(net.grad_hidden.w.Get(),
+                                   net.grad_hidden.b.Get(), net.dpre.Get(),
+                                   batch.x, n);
 
   CUDA_CHECK(cudaGetLastError());
   return 0;
@@ -322,7 +322,7 @@ int Backward(const Network &net, const Batch &batch) {
 int SgdStep(Network &net, float lr) {
   // Все параметры за один запуск: один блок, потоков ровно столько,
   // сколько параметров (хвостовой варп недогружен — это неважно).
-  SgdKernel<<<1, kParamCount>>>(
+  SgdKernel<<<1, param_count>>>(
       net.hidden.w.Get(), net.hidden.b.Get(), net.out.w.Get(), net.out.b.Get(),
       net.grad_hidden.w.Get(), net.grad_hidden.b.Get(), net.grad_out.w.Get(),
       net.grad_out.b.Get(), lr);

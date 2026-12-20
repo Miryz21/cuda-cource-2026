@@ -1,7 +1,7 @@
 // Lab 4: отдельная проверка Reduce средней MSE по батчу (lab4.md, строка 29).
 // MseKernel проверяется через публичный Loss. Формы данных по заданию:
-// один элемент, неполный блок (n < kThreads), данные больше блока
-// (n > kThreads), случайные данные. Ядро одноблоковое: при n > kThreads
+// один элемент, неполный блок (n < threads), данные больше блока
+// (n > threads), случайные данные. Ядро одноблоковое: при n > threads
 // потоки копят элементы с шагом blockDim.x (частичные суммы), которые
 // объединяются деревом в shared memory — «частичные результаты объединяются
 // на GPU» (строка 18 задания). Плюс побитовая детерминированность повтора.
@@ -27,8 +27,8 @@
 
 namespace {
 
-constexpr int kMaxN = 4097;  // максимальный размер кейса
-constexpr double kRelTol = 1e-5;  // относительный допуск против эталонов
+constexpr int max_n = 4097;  // максимальный размер кейса
+constexpr double rel_tol = 1e-5;  // относительный допуск против эталонов
 
 int failures = 0;
 
@@ -121,7 +121,7 @@ float RunCase(const char *name, int n, bool random, Network &net,
   const double den = std::max(std::abs(ref_double), 1e-9);
   const double err_thrust = std::abs(gpu - ref_thrust) / den;
   const double err_double = std::abs(gpu - ref_double) / den;
-  const bool ok = err_thrust <= kRelTol && err_double <= kRelTol;
+  const bool ok = err_thrust <= rel_tol && err_double <= rel_tol;
   if (!ok) {
     ++failures;
   }
@@ -135,18 +135,18 @@ float RunCase(const char *name, int n, bool random, Network &net,
 
 int main() {
   Network net;
-  if (Init(net, kMaxN) != 0) {
+  if (Init(net, max_n) != 0) {
     return 1;
   }
-  DeviceBuffer d_y(kMaxN), d_loss(1);
+  DeviceBuffer d_y(max_n), d_loss(1);
 
   std::printf("Reduce средней MSE (MseKernel через Loss) против эталонов:\n");
   RunCase("один элемент", 1, false, net, d_y, d_loss, 42);
   RunCase("неполный блок (меньше варпа)", 7, false, net, d_y, d_loss, 42);
   RunCase("неполный блок", 100, false, net, d_y, d_loss, 42);
-  RunCase("под блоком на 1", kThreads - 1, false, net, d_y, d_loss, 42);
-  RunCase("ровно блок", kThreads, false, net, d_y, d_loss, 42);
-  RunCase("данные больше блока: +1", kThreads + 1, false, net, d_y, d_loss, 42);
+  RunCase("под блоком на 1", threads - 1, false, net, d_y, d_loss, 42);
+  RunCase("ровно блок", threads, false, net, d_y, d_loss, 42);
+  RunCase("данные больше блока: +1", threads + 1, false, net, d_y, d_loss, 42);
   RunCase("данные больше блока", 1000, false, net, d_y, d_loss, 42);
   RunCase("данные больше блока, простое n", 4097, false, net, d_y, d_loss, 42);
   RunCase("случайные данные", 999, true, net, d_y, d_loss, 7);
