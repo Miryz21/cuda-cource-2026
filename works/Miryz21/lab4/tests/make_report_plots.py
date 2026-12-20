@@ -7,7 +7,7 @@
   - convergence.png — кривые MSE(train) по seed'ам (лог-шкала) + разброс;
   - predictions.png — предсказания против sin(x) на test (прогон по умолчанию);
   - loss_terrain.png — 3D-срез функции потерь через центроид траекторий (PCA)
-    + проекция пространства весов: траектории, цвет точки — истинный log10 MSE.
+    + контурная панель с траекториями обучения, окрашенными по эпохам.
 
 Нужен python с numpy и matplotlib. Запуск (из любого каталога; скрипт сам
 переходит в works/Miryz21/lab4). cuDNN — как в tests/run_tests.sh:
@@ -29,6 +29,7 @@ import matplotlib
 
 matplotlib.use("Agg")  # без GUI: запись PNG в файл
 import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 
 # cuDNN-загрузчик: та же конвенция, что в tests/run_tests.sh (CUDNN_ROOT).
@@ -202,12 +203,13 @@ def plot_terrain(solutions, x, y):
 
     Базис: PCA по объединению снимков весов (--log-weights) всех прогонов;
     top-2 оси ковариации траекторий совпадают с направлениями спуска обучения
-    (Goodfellow et al., 2015), поэтому траектории идут вдоль осей. 3D-панель —
+    (Goodfellow et al., 2015), поэтому траектории идут вдоль осей. Обе панели —
     срез функции потерь через центроид траекторий вдоль PC1/PC2 (срез по
-    выбранным направлениям, Li et al., 2018); реконструкция усечённая,
-    абсолютные значения поля завышены. 2D-панель — нейтральная проекция:
-    траектории обучения и финальные точки, цвет которых — истинный log10 MSE
-    по всем 49 мерам; точки не спорят с полем среза.
+    выбранным направлениям, Li et al., 2018): 3D-поверхность и контурная
+    панель. Поверх поля проложены траектории обучения, окрашенные по эпохам
+    (белый старт -> тёмный финал); усечённая реконструкция завышает
+    абсолютные значения поля, поэтому спуск читается по цвету пути, а не по
+    монотонности линии на поле.
     """
     wmat = np.array([s["weights"] for s in solutions])
     traj_all = np.vstack(
@@ -217,7 +219,6 @@ def plot_terrain(solutions, x, y):
     explained = sv**2 / (sv**2).sum()
     coords = (wmat - center) @ vt[:2].T
     proj_all = (traj_all - center) @ vt[:2].T
-    true_log10 = np.log10(np.maximum(grid_loss(wmat, x, y), 1e-10))
 
     lim = 2.5 * proj_all.std(axis=0)
     p1 = np.linspace(-lim[0], lim[0], GRID)
@@ -243,29 +244,40 @@ def plot_terrain(solutions, x, y):
         fontsize=10,
     )
     ax2d = fig.add_subplot(1, 2, 2)
+    cs = ax2d.contourf(g1, g2, loss, levels=20, cmap="viridis")
+    fig.colorbar(cs, ax=ax2d, label="log10 MSE (срез, обучающая выборка)")
+    ramp = plt.get_cmap("gray_r")  # белый старт -> тёмный финал по эпохам
     for s in solutions:
-        # Траектория: проекция всех снимков весов (инициализация -> финал).
-        traj = (np.array([w for _, w in s["traj"]]) - center) @ vt[:2].T
+        # Траектория: проекция снимков весов; цвет сегмента — доля эпохи.
+        pts = (np.array([w for _, w in s["traj"]]) - center) @ vt[:2].T
+        tags = np.array([t for t, _ in s["traj"]], dtype=float)
+        frac = (tags - tags[0]) / (tags[-1] - tags[0])
+        segs = np.stack([pts[:-1], pts[1:]], axis=1)
         is_default = s["seed"] is None
-        ax2d.plot(traj[:, 0], traj[:, 1],
-                  color="tab:red" if is_default else "gray",
-                  lw=1.6 if is_default else 0.7,
-                  alpha=0.9 if is_default else 0.45, zorder=2)
-    # Финалы: цвет — истинный log10 MSE (полные 49 мер), а не поле среза.
-    sc = ax2d.scatter(coords[:, 0], coords[:, 1], c=true_log10,
-                      cmap="viridis", s=70, zorder=3, edgecolors="black",
-                      linewidths=0.8)
+        # Белая подложка читается и на тёмном, и на светлом поле.
+        ax2d.add_collection(LineCollection(
+            segs, colors="white", zorder=2,
+            linewidths=2.4 if is_default else 1.6, alpha=0.7))
+        ax2d.add_collection(LineCollection(
+            segs, colors=ramp(frac[:-1]), zorder=3,
+            linewidths=1.6 if is_default else 1.0))
     for s, (c1, c2) in zip(solutions, coords):
-        ax2d.annotate("42" if s["seed"] is None else str(s["seed"]), (c1, c2),
-                      textcoords="offset points", xytext=(7, 7), fontsize=8)
-    fig.colorbar(sc, ax=ax2d, label="log10 MSE (истинный, обучающая выборка)")
+        is_default = s["seed"] is None
+        ax2d.plot(c1, c2, "o", color="tab:red" if is_default else "white",
+                  markersize=8 if is_default else 6, zorder=4,
+                  markeredgecolor="darkred" if is_default else "black",
+                  markeredgewidth=0.8)
+        ax2d.annotate("42" if is_default else str(s["seed"]), (c1, c2),
+                      textcoords="offset points", xytext=(6, 6),
+                      fontsize=9 if is_default else 8,
+                      color="tab:red" if is_default else "black")
     ax2d.set_xlabel("PC1")
     ax2d.set_ylabel("PC2")
-    ax2d.set_title("Проекция на PC1/PC2: траектории; цвет точки — "
-                   "истинный log10 MSE")
+    ax2d.set_title("Срез лосса и траектории обучения; цвет пути — эпоха "
+                   "(белый старт -> тёмный финал)")
     ax2d.legend(handles=[
-        Line2D([], [], color="gray", lw=0.7, alpha=0.6,
-               label="траектории seed 1–10"),
+        Line2D([], [], color="black", lw=1.0,
+               label="траектории seed 1–10 (цвет — эпоха)"),
         Line2D([], [], color="tab:red", lw=1.6,
                label="прогон по умолчанию (seed 42)"),
     ], loc="lower left", fontsize=8)
