@@ -200,13 +200,15 @@ def grid_loss(weights, x, y):
 def plot_terrain(solutions, x, y):
     """G3: ландшафт ошибки и траектория обучения — один простой график.
 
-    Координаты — спуск прогона по умолчанию (seed 42): x — доля пути по
-    прямой от инициализации к итогу, y — отклонение вбок от этого пути (u —
-    главное поперечное направление траектории). Поле — истинный log10 MSE
-    на train для полных векторов весов w(t, s) = w_init + t*d + s*u (без
-    усечения): вдоль траектории отклонение поля <= 0.27 log10. Малиновая
-    линия — траектория обучения: от светлого старта (высокая ошибка) по дну
-    долины к тёмному итогу.
+    Координаты — спуск прогона по умолчанию (seed 42): путь — прямая между
+    начальными и итоговыми весами в 49-мерном пространстве весов сети
+    1→16→1; x — доля
+    пути вдоль неё (0 — начальные веса, 1 — итоговые), y — поперечное
+    отклонение от прямой в долях её длины (обе оси безразмерные); u —
+    главное поперечное направление траектории. Поле — истинный log10 MSE
+    на train для полных векторов весов (без усечения): вдоль траектории
+    отклонение поля <= 0.27 log10. Малиновая линия — траектория обучения:
+    от светлого старта (высокая ошибка) по дну долины к тёмному итогу.
     """
     sol = next(s for s in solutions if s["seed"] is None)
     traj = np.array([w for _, w in sol["traj"]])
@@ -218,14 +220,17 @@ def plot_terrain(solutions, x, y):
     # u: главное поперечное направление отклонений траектории от прямой.
     dev_perp = dev - np.outer(dev @ d_hat, d_hat)
     u = np.linalg.svd(dev_perp, full_matrices=False)[2][0]
-    s_traj = dev @ u
+    path_len = np.linalg.norm(d)  # длина прямой в единицах весов
+    # Отклонение — в долях длины пути: обе оси безразмерные.
+    s_traj = (dev @ u) / path_len
     s_lim = 1.25 * np.abs(s_traj).max()
 
     tt = np.linspace(0.0, 1.0, GRID)
     ss = np.linspace(-s_lim, s_lim, GRID)
     gt, gs = np.meshgrid(tt, ss)
     flat = np.stack([gt.ravel(), gs.ravel()], axis=1)
-    weights = w_init + flat[:, 0:1] * d + flat[:, 1:2] * u
+    weights = (w_init + flat[:, 0:1] * d
+               + (flat[:, 1:2] * path_len) * u)
     loss = np.log10(np.maximum(grid_loss(weights, x, y), 1e-10)).reshape(
         GRID, GRID
     )
@@ -245,10 +250,17 @@ def plot_terrain(solutions, x, y):
             markeredgecolor="black", zorder=5)
     ax.plot(t_traj[-1], s_traj[-1], "o", color="crimson", markersize=8,
             markeredgecolor="darkred", zorder=5)
-    ax.set_xlabel("путь от инициализации к итогу (доля пути)")
-    ax.set_ylabel("отклонение от этого пути")
-    ax.set_title("Траектория обучения на ландшафте ошибки (seed 42)")
-    fig.tight_layout()
+    ax.set_xlabel("доля пути от инициализации к итогу "
+                  "(0 — начальные веса, 1 — итоговые)")
+    ax.set_ylabel("отклонение от пути (в долях его длины)")
+    ax.set_title("Ландшафт ошибки в пространстве весов сети 1→16→1\n"
+                 "малиновая линия — траектория обучения (seed 42)")
+    fig.text(0.5, 0.005,
+             "пространство — 49-мерное пространство весов сети 1→16→1: точка "
+             "в нём — копия весов;\nпуть — прямая между начальными и итоговыми "
+             "весами; отклонение — поперёк неё",
+             ha="center", va="bottom", fontsize=8)
+    fig.tight_layout(rect=[0.0, 0.07, 1.0, 1.0])
     path = IMAGES / "loss_terrain.png"
     fig.savefig(path)
     plt.close(fig)
