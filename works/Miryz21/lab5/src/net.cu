@@ -354,6 +354,116 @@ int ResizeNetwork(Network *net, std::size_t batch) {
   return 0;
 }
 
+// Градиенты двух линейных выходных слоёв: от dlogits до dlin1n (веса и
+// смещения, ReLU-маска между слоями). Код: 0 — успех, 1 — ошибка.
+int BackwardDensePart(Network &net, std::size_t batch) {
+  const std::size_t logit_blocks =
+      (num_classes + block_threads - 1) / block_threads;
+  LinearBiasGradKernel<<<logit_blocks, block_threads>>>(
+      net.dlogits.Get(), batch, num_classes,
+      net.grads.Get() + net.seg_off[seg_lin3_b]);
+  CUDA_CHECK(cudaGetLastError());
+  if (GemmWeightGrad(net, lin2_out, num_classes, net.lin2.Get(),
+                     net.dlogits.Get(),
+                     net.grads.Get() + net.seg_off[seg_lin3_w], batch) != 0 ||
+      GemmInputGrad(net, lin2_out, num_classes,
+                    net.params.Get() + net.seg_off[seg_lin3_w],
+                    net.dlogits.Get(), net.dlin2.Get(), batch) != 0) {
+    return 1;
+  }
+  const std::size_t lin2_total = batch * lin2_out;
+  ReluBackwardKernel<<<(lin2_total + block_threads - 1) / block_threads,
+                       block_threads>>>(net.dlin2.Get(), net.lin2.Get(),
+                                        lin2_total);
+  CUDA_CHECK(cudaGetLastError());
+  LinearBiasGradKernel<<<1, block_threads>>>(
+      net.dlin2.Get(), batch, lin2_out,
+      net.grads.Get() + net.seg_off[seg_lin2_b]);
+  CUDA_CHECK(cudaGetLastError());
+  if (GemmWeightGrad(net, lin1_out, lin2_out, net.lin1n.Get(), net.dlin2.Get(),
+                     net.grads.Get() + net.seg_off[seg_lin2_w], batch) != 0 ||
+      GemmInputGrad(net, lin1_out, lin2_out,
+                    net.params.Get() + net.seg_off[seg_lin2_w], net.dlin2.Get(),
+                    net.dlin1n.Get(), batch) != 0) {
+    return 1;
+  }
+  return 0;
+}
+
+// Градиенты блока нормализации и Linear1: от dlin1n до градиента стадии 4
+// (ReLU-маска, LayerNorm, веса и смещения). Код: 0 — успех, 1 — ошибка.
+int BackwardNormPart(Network &net, std::size_t batch) {
+  const std::size_t lin1n_total = batch * lin1_out;
+  ReluBackwardKernel<<<(lin1n_total + block_threads - 1) / block_threads,
+                       block_threads>>>(net.dlin1n.Get(), net.lin1n.Get(),
+                                        lin1n_total);
+  CUDA_CHECK(cudaGetLastError());
+  if (LayerNormBackward(net.lin1.Get(), net.dlin1n.Get(),
+                        net.params.Get() + net.seg_off[seg_ln_gamma],
+                        net.row_mean.Get(), net.row_rstd.Get(), batch, lin1_out,
+                        net.dlin1.Get(),
+                        net.grads.Get() + net.seg_off[seg_ln_gamma],
+                        net.grads.Get() + net.seg_off[seg_ln_beta]) != 0) {
+    return 1;
+  }
+  const std::size_t lin1_blocks =
+      (lin1_out + block_threads - 1) / block_threads;
+  LinearBiasGradKernel<<<lin1_blocks, block_threads>>>(
+      net.dlin1.Get(), batch, lin1_out,
+      net.grads.Get() + net.seg_off[seg_lin1_b]);
+  CUDA_CHECK(cudaGetLastError());
+  if (GemmWeightGrad(net, flatten_dim, lin1_out, net.stage[4].Get(),
+                     net.dlin1.Get(), net.grads.Get() + net.seg_off[seg_lin1_w],
+                     batch) != 0 ||
+      GemmInputGrad(net, flatten_dim, lin1_out,
+                    net.params.Get() + net.seg_off[seg_lin1_w], net.dlin1.Get(),
+                    StageGrad(net, 4), batch) != 0) {
+    return 1;
+  }
+  return 0;
+}
+
+// Градиенты пяти свёрточных стадий от градиента стадии 4: backward pooling,
+// ReLU, веса и вход свёрток. Код: 0 — успех, 1 — ошибка.
+int BackwardConvPart(Network &net, std::size_t batch) {
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  for (int i = 4; i >= 0; --i) {
+    if (conv_pool[i]) {
+      CUDNN_CHECK(cudnnPoolingBackward(
+          net.cudnn, net.pool_desc[i], &alpha, net.pool_y[i],
+          net.stage[i].Get(), net.pool_y[i], net.dstage[i].Get(), net.conv_y[i],
+          net.conv[i].Get(), &beta, net.conv_y[i], net.dconv[i].Get()));
+    }
+    const std::size_t plane =
+        static_cast<std::size_t>(conv_size[i]) * conv_size[i];
+    const std::size_t total = batch * conv_filters[i] * plane;
+    ReluBackwardKernel<<<(total + block_threads - 1) / block_threads,
+                         block_threads>>>(net.dconv[i].Get(), net.conv[i].Get(),
+                                          total);
+    CUDA_CHECK(cudaGetLastError());
+    ConvBiasGradKernel<<<conv_filters[i], block_threads>>>(
+        net.dconv[i].Get(), conv_filters[i], static_cast<int>(plane), batch,
+        net.grads.Get() + net.seg_off[2 * i + 1]);
+    CUDA_CHECK(cudaGetLastError());
+    const float *in = i == 0 ? net.input.Get() : StageOut(net, i - 1);
+    CUDNN_CHECK(cudnnConvolutionBackwardFilter(
+        net.cudnn, &alpha, net.conv_x[i], in, net.conv_y[i], net.dconv[i].Get(),
+        net.conv_desc[i], net.bwd_filter_algo, net.workspace.Get(),
+        net.workspace_bytes, &beta, net.conv_w[i],
+        net.grads.Get() + net.seg_off[2 * i]));
+    if (i > 0) {
+      CUDNN_CHECK(cudnnConvolutionBackwardData(
+          net.cudnn, &alpha, net.conv_w[i],
+          net.params.Get() + net.seg_off[2 * i], net.conv_y[i],
+          net.dconv[i].Get(), net.conv_desc[i], net.bwd_data_algo,
+          net.workspace.Get(), net.workspace_bytes, &beta, net.conv_x[i],
+          StageGrad(net, i - 1)));
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int InitNetwork(Network *net, std::size_t batch) {
@@ -470,101 +580,13 @@ int ForwardNetwork(Network &net, const float *x) {
 
 int BackwardNetwork(Network &net, const int *labels) {
   const std::size_t batch = net.batch;
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
   if (SoftmaxCrossEntropyBackward(net.logits.Get(), labels, batch, num_classes,
                                   net.dlogits.Get()) != 0) {
     return 1;
   }
-  const std::size_t logit_blocks =
-      (num_classes + block_threads - 1) / block_threads;
-  LinearBiasGradKernel<<<logit_blocks, block_threads>>>(
-      net.dlogits.Get(), batch, num_classes,
-      net.grads.Get() + net.seg_off[seg_lin3_b]);
-  CUDA_CHECK(cudaGetLastError());
-  if (GemmWeightGrad(net, lin2_out, num_classes, net.lin2.Get(),
-                     net.dlogits.Get(),
-                     net.grads.Get() + net.seg_off[seg_lin3_w], batch) != 0 ||
-      GemmInputGrad(net, lin2_out, num_classes,
-                    net.params.Get() + net.seg_off[seg_lin3_w],
-                    net.dlogits.Get(), net.dlin2.Get(), batch) != 0) {
+  if (BackwardDensePart(net, batch) != 0 || BackwardNormPart(net, batch) != 0 ||
+      BackwardConvPart(net, batch) != 0) {
     return 1;
-  }
-  const std::size_t lin2_total = batch * lin2_out;
-  ReluBackwardKernel<<<(lin2_total + block_threads - 1) / block_threads,
-                       block_threads>>>(net.dlin2.Get(), net.lin2.Get(),
-                                        lin2_total);
-  CUDA_CHECK(cudaGetLastError());
-  LinearBiasGradKernel<<<1, block_threads>>>(
-      net.dlin2.Get(), batch, lin2_out,
-      net.grads.Get() + net.seg_off[seg_lin2_b]);
-  CUDA_CHECK(cudaGetLastError());
-  if (GemmWeightGrad(net, lin1_out, lin2_out, net.lin1n.Get(), net.dlin2.Get(),
-                     net.grads.Get() + net.seg_off[seg_lin2_w], batch) != 0 ||
-      GemmInputGrad(net, lin1_out, lin2_out,
-                    net.params.Get() + net.seg_off[seg_lin2_w], net.dlin2.Get(),
-                    net.dlin1n.Get(), batch) != 0) {
-    return 1;
-  }
-  const std::size_t lin1n_total = batch * lin1_out;
-  ReluBackwardKernel<<<(lin1n_total + block_threads - 1) / block_threads,
-                       block_threads>>>(net.dlin1n.Get(), net.lin1n.Get(),
-                                        lin1n_total);
-  CUDA_CHECK(cudaGetLastError());
-  if (LayerNormBackward(net.lin1.Get(), net.dlin1n.Get(),
-                        net.params.Get() + net.seg_off[seg_ln_gamma],
-                        net.row_mean.Get(), net.row_rstd.Get(), batch, lin1_out,
-                        net.dlin1.Get(),
-                        net.grads.Get() + net.seg_off[seg_ln_gamma],
-                        net.grads.Get() + net.seg_off[seg_ln_beta]) != 0) {
-    return 1;
-  }
-  const std::size_t lin1_blocks =
-      (lin1_out + block_threads - 1) / block_threads;
-  LinearBiasGradKernel<<<lin1_blocks, block_threads>>>(
-      net.dlin1.Get(), batch, lin1_out,
-      net.grads.Get() + net.seg_off[seg_lin1_b]);
-  CUDA_CHECK(cudaGetLastError());
-  if (GemmWeightGrad(net, flatten_dim, lin1_out, net.stage[4].Get(),
-                     net.dlin1.Get(), net.grads.Get() + net.seg_off[seg_lin1_w],
-                     batch) != 0 ||
-      GemmInputGrad(net, flatten_dim, lin1_out,
-                    net.params.Get() + net.seg_off[seg_lin1_w], net.dlin1.Get(),
-                    StageGrad(net, 4), batch) != 0) {
-    return 1;
-  }
-  for (int i = 4; i >= 0; --i) {
-    if (conv_pool[i]) {
-      CUDNN_CHECK(cudnnPoolingBackward(
-          net.cudnn, net.pool_desc[i], &alpha, net.pool_y[i],
-          net.stage[i].Get(), net.pool_y[i], net.dstage[i].Get(), net.conv_y[i],
-          net.conv[i].Get(), &beta, net.conv_y[i], net.dconv[i].Get()));
-    }
-    const std::size_t plane =
-        static_cast<std::size_t>(conv_size[i]) * conv_size[i];
-    const std::size_t total = batch * conv_filters[i] * plane;
-    ReluBackwardKernel<<<(total + block_threads - 1) / block_threads,
-                         block_threads>>>(net.dconv[i].Get(), net.conv[i].Get(),
-                                          total);
-    CUDA_CHECK(cudaGetLastError());
-    ConvBiasGradKernel<<<conv_filters[i], block_threads>>>(
-        net.dconv[i].Get(), conv_filters[i], static_cast<int>(plane), batch,
-        net.grads.Get() + net.seg_off[2 * i + 1]);
-    CUDA_CHECK(cudaGetLastError());
-    const float *in = i == 0 ? net.input.Get() : StageOut(net, i - 1);
-    CUDNN_CHECK(cudnnConvolutionBackwardFilter(
-        net.cudnn, &alpha, net.conv_x[i], in, net.conv_y[i], net.dconv[i].Get(),
-        net.conv_desc[i], net.bwd_filter_algo, net.workspace.Get(),
-        net.workspace_bytes, &beta, net.conv_w[i],
-        net.grads.Get() + net.seg_off[2 * i]));
-    if (i > 0) {
-      CUDNN_CHECK(cudnnConvolutionBackwardData(
-          net.cudnn, &alpha, net.conv_w[i],
-          net.params.Get() + net.seg_off[2 * i], net.conv_y[i],
-          net.dconv[i].Get(), net.conv_desc[i], net.bwd_data_algo,
-          net.workspace.Get(), net.workspace_bytes, &beta, net.conv_x[i],
-          StageGrad(net, i - 1)));
-    }
   }
   return 0;
 }
