@@ -55,9 +55,8 @@ struct ProfileContext {
   const Dataset *ds = nullptr;
   Network *net = nullptr;
   DeviceBuffer<std::uint8_t> d_pixels;
-  DeviceBuffer<int> d_indices;
-  DeviceBuffer<int> d_labels;
-  DeviceBuffer<int> d_augs;
+  DeviceBuffer<int> d_meta;  // [indices | labels | augs] батча
+  std::vector<int> h_meta;  // хост-стейдж метаданных батча
   DeviceBuffer<float> d_batch_in;
   DeviceBuffer<float> d_row_loss;
   std::mt19937 rng{42};
@@ -83,31 +82,26 @@ void AdvanceOrder(ProfileContext &ctx, std::size_t batch) {
   ctx.cursor += batch;
 }
 
-// Заполняет индексы/метки/аугментации на хосте и передаёт на GPU — фаза
-// «данные». Код: 0 — успех, 1 — ошибка CUDA.
+// Заполняет метаданные батча [indices | labels | augs] на хосте и передаёт
+// одним переводом на GPU — фаза «данные». Код: 0 — успех, 1 — ошибка CUDA.
 int UploadBatch(ProfileContext &ctx, std::size_t begin, std::size_t size,
                 bool augment) {
-  std::vector<int> indices(size);
-  std::vector<int> labels(size);
-  std::vector<int> augs(augment ? size * 3 : 0);
+  ctx.h_meta.resize(size * (augment ? 5 : 2));
   for (std::size_t k = 0; k < size; ++k) {
     const std::size_t idx = ctx.order[begin + k];
-    indices[k] = static_cast<int>(idx);
-    labels[k] = static_cast<int>(ctx.ds->fine[idx]);
+    ctx.h_meta[k] = static_cast<int>(idx);
+    ctx.h_meta[size + k] = static_cast<int>(ctx.ds->fine[idx]);
     if (augment) {
-      augs[k * 3] = static_cast<int>(ctx.rng() % (2 * crop_pad + 1));
-      augs[k * 3 + 1] = static_cast<int>(ctx.rng() % (2 * crop_pad + 1));
-      augs[k * 3 + 2] = static_cast<int>(ctx.rng() % 2);
+      ctx.h_meta[2 * size + k * 3] =
+          static_cast<int>(ctx.rng() % (2 * crop_pad + 1));
+      ctx.h_meta[2 * size + k * 3 + 1] =
+          static_cast<int>(ctx.rng() % (2 * crop_pad + 1));
+      ctx.h_meta[2 * size + k * 3 + 2] = static_cast<int>(ctx.rng() % 2);
     }
   }
-  CUDA_CHECK(cudaMemcpy(ctx.d_indices.Get(), indices.data(), size * sizeof(int),
+  CUDA_CHECK(cudaMemcpy(ctx.d_meta.Get(), ctx.h_meta.data(),
+                        ctx.h_meta.size() * sizeof(int),
                         cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(ctx.d_labels.Get(), labels.data(), size * sizeof(int),
-                        cudaMemcpyHostToDevice));
-  if (augment) {
-    CUDA_CHECK(cudaMemcpy(ctx.d_augs.Get(), augs.data(), size * 3 * sizeof(int),
-                          cudaMemcpyHostToDevice));
-  }
   return 0;
 }
 
@@ -122,8 +116,10 @@ int RunProfileStep(ProfileContext &ctx, std::size_t begin, std::size_t size,
   out->data = MsSince(start);
 
   start = Clock::now();
-  const int *augs = augment ? ctx.d_augs.Get() : nullptr;
-  if (PrepareBatch(ctx.d_pixels.Get(), ctx.d_indices.Get(), augs, augment, size,
+  const int *indices = ctx.d_meta.Get();
+  const int *labels = indices + size;
+  const int *augs = augment ? indices + 2 * size : nullptr;
+  if (PrepareBatch(ctx.d_pixels.Get(), indices, augs, augment, size,
                    ctx.d_batch_in.Get()) != 0) {
     return 1;
   }
@@ -132,16 +128,15 @@ int RunProfileStep(ProfileContext &ctx, std::size_t begin, std::size_t size,
 
   start = Clock::now();
   if (ForwardNetwork(*ctx.net, ctx.d_batch_in.Get()) != 0 ||
-      SoftmaxCrossEntropyForward(ctx.net->logits.Get(), ctx.d_labels.Get(),
-                                 size, num_classes,
-                                 ctx.d_row_loss.Get()) != 0) {
+      SoftmaxCrossEntropyForward(ctx.net->logits.Get(), labels, size,
+                                 num_classes, ctx.d_row_loss.Get()) != 0) {
     return 1;
   }
   CUDA_CHECK(cudaDeviceSynchronize());
   out->forward = MsSince(start);
 
   start = Clock::now();
-  if (BackwardNetwork(*ctx.net, ctx.d_labels.Get()) != 0) {
+  if (BackwardNetwork(*ctx.net, labels) != 0) {
     return 1;
   }
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -222,9 +217,8 @@ int main(int argc, char **argv) {
   ctx.d_pixels = DeviceBuffer<std::uint8_t>(pixels);
   CUDA_CHECK(cudaMemcpy(ctx.d_pixels.Get(), ds.pixels.data(), pixels,
                         cudaMemcpyHostToDevice));
-  ctx.d_indices = DeviceBuffer<int>(batch);
-  ctx.d_labels = DeviceBuffer<int>(batch);
-  ctx.d_augs = DeviceBuffer<int>(batch * 3);
+  ctx.d_meta = DeviceBuffer<int>(batch * 5);  // [indices | labels | augs]
+  ctx.h_meta.reserve(batch * 5);
   ctx.d_batch_in = DeviceBuffer<float>(batch * image_channels * plane_size);
   ctx.d_row_loss = DeviceBuffer<float>(batch);
   ctx.order.resize(ds.count);
