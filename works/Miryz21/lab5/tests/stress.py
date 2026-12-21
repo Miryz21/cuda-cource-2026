@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Стресс-тест submission против лимитов раннера lab5: <60 с на вызов,
-<512 МиБ VRAM, 1024 МиБ RAM. Генерирует синтетический датасет (100 классов —
-learnable-узоры 4x4 с шумом и оттенками; train и eval с разными зернами),
-запускает train и eval, опрашивает nvidia-smi и /proc, печатает пики и
-вердикт по лимитам.
+<512 МиБ VRAM, 1024 МиБ RAM. Заодно воспроизводит проверку качества
+контракта: синтетика в формате CIFAR-100 (у каждого класса свой случайный
+шаблон 4x4 RGB, апскейл до 32x32, плюс гауссов шум и сдвиг; метки
+равномерны), top-1 на отложенных изображениях должен давать ошибку не выше
+20% ошибки константного прогноза на тех же изображениях.
 
 Запуск (LD_LIBRARY_PATH должен указывать на библиотеки cuDNN и CUDA):
     LD_LIBRARY_PATH=<cudnn>/lib:/usr/local/cuda/lib64 \
@@ -11,6 +12,7 @@ learnable-узоры 4x4 с шумом и оттенками; train и eval с �
 """
 
 import os
+import pathlib
 import subprocess
 import sys
 import tempfile
@@ -23,43 +25,47 @@ LIMIT_VRAM_MIB = 512.0
 LIMIT_RAM_MIB = 1024.0
 RECORD_SIZE = 3074
 IMAGE_SIZE = 32
+TEMPLATE_SIZE = 4
+CLASSES = 100
+NOISE = 40.0  # сигма в единицах пикселя 0..255, как у короткой GPU-проверки
+SHIFT = 2  # максимальный сдвиг изображения в пикселях
 
 
-def smooth_pattern(rng: np.random.Generator) -> np.ndarray:
-    """Низкочастотный узор: интерполяция случайной сетки 4x4 до 32x32."""
-    coarse = rng.random((4, 4))
-    # Двукратная билинейная интерполяция: 4x4 -> 8x8 -> ... -> 32x32.
-    pattern = coarse
-    while pattern.shape[0] < IMAGE_SIZE:
-        pattern = np.repeat(np.repeat(pattern, 2, axis=0), 2, axis=1)
-        pattern = (pattern[:-1, :-1] + pattern[1:, :-1] + pattern[:-1, 1:] + pattern[1:, 1:]) / 4.0
-        # Возвращаем размер: после усреднения меньше на 1 по осям.
-        pattern = np.pad(pattern, ((0, 1), (0, 1)), mode="edge")
-    return pattern
+def fill_dataset(templates: np.ndarray, count: int, rng: np.random.Generator) -> bytes:
+    """count записей: шаблон класса + шум + сдвиг; метки равномерны."""
+    labels = rng.integers(0, templates.shape[0], count)
+    images = templates[labels].astype(np.float32)
+    images += rng.normal(0.0, NOISE, images.shape)
+    for i in range(count):
+        dy, dx = rng.integers(-SHIFT, SHIFT + 1, 2)
+        images[i] = np.roll(images[i], (dy, dx), axis=(1, 2))
+    pixels = np.clip(images, 0, 255).astype(np.uint8).reshape(count, -1)
+    records = np.zeros((count, RECORD_SIZE), dtype=np.uint8)
+    records[:, 0] = labels // 5  # coarse-метка 0..19, как у настоящих CIFAR-100
+    records[:, 1] = labels
+    records[:, 2:] = pixels
+    return records.tobytes()
 
 
-def make_record(rng: np.random.Generator, fine: int) -> bytes:
-    """Запись CIFAR-100: coarse-метка, fine-метка, плоскости R, G, B."""
-    pattern = smooth_pattern(rng)
-    noise = rng.normal(0.0, 0.15, (IMAGE_SIZE, IMAGE_SIZE))
-    gray = np.clip(pattern + noise, 0.0, 1.0)
-    # Три канала: узор + сдвиги оттенка, чтобы класс был виден и по цвету.
-    channels = [
-        np.clip(gray * tint, 0, 1)
-        for tint in (1.0, 0.6 + 0.4 * ((fine // 10) % 2), 0.6 + 0.4 * (fine % 2))
-    ]
-    coarse = fine // 5  # 0..19, как у настоящих CIFAR-100
-    return bytes([coarse, fine]) + b"".join(
-        (channel * 255).astype(np.uint8).tobytes() for channel in channels
-    )
+def quality(train_recs: bytes, eval_recs: bytes, preds_path: str) -> tuple:
+    """Проверка контракта: ошибка top-1 против ошибки константного прогноза.
 
-
-def write_dataset(path: str, count: int, seed: int) -> None:
-    """Пишет count записей синтетики в path; классы чередуются i % 100."""
-    rng = np.random.default_rng(seed)
-    with open(path, "wb") as out:
-        for i in range(count):
-            out.write(make_record(rng, i % 100))
+    Константа — самый частый класс обучающей выборки, при равенстве берётся
+    меньший класс. Возвращает (точность, точность константы, класс, вердикт).
+    """
+    n = len(eval_recs) // RECORD_SIZE
+    labels = [eval_recs[i * RECORD_SIZE + 1] for i in range(n)]
+    preds = [int(line) for line in pathlib.Path(preds_path).read_text().split()]
+    accuracy = sum(1 for i in range(n) if preds[i] == labels[i]) / n
+    counts: dict = {}
+    for i in range(len(train_recs) // RECORD_SIZE):
+        label = train_recs[i * RECORD_SIZE + 1]
+        counts[label] = counts.get(label, 0) + 1
+    top = max(counts.values())
+    const_class = min(label for label, c in counts.items() if c == top)
+    const_accuracy = sum(1 for label in labels if label == const_class) / n
+    error, const_error = 1.0 - accuracy, 1.0 - const_accuracy
+    return accuracy, const_accuracy, const_class, error <= 0.2 * const_error
 
 
 def poll_once(pid: int, peak: dict) -> None:
@@ -100,11 +106,21 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="lab5_stress_")
     train_bin = os.path.join(workdir, "train.bin")
     eval_bin = os.path.join(workdir, "eval.bin")
+    preds_txt = os.path.join(workdir, "preds.txt")
     checkpoint = os.path.join(workdir, "model.ckpt")
-    write_dataset(train_bin, count, 42)
-    # Eval — независимая выборка: при общем зерне eval оказывается
-    # подмножеством train и «качество» меряет запоминание, а не обобщение.
-    write_dataset(eval_bin, count // 2, 7)
+    # Один поток ГСЧ: сначала шаблоны классов, затем train и eval. Шаблоны
+    # у двух наборов общие (класс — это шаблон), а выборки независимы: при
+    # общем зерне eval оказывается подмножеством train и «качество» меряет
+    # запоминание, а не обобщение.
+    rng = np.random.default_rng(42)
+    small = rng.uniform(0.0, 255.0, (CLASSES, 3, TEMPLATE_SIZE, TEMPLATE_SIZE))
+    templates = small.repeat(IMAGE_SIZE // TEMPLATE_SIZE, axis=2).repeat(
+        IMAGE_SIZE // TEMPLATE_SIZE, axis=3
+    )
+    train_recs = fill_dataset(templates, count, rng)
+    eval_recs = fill_dataset(templates, count // 2, rng)
+    pathlib.Path(train_bin).write_bytes(train_recs)
+    pathlib.Path(eval_bin).write_bytes(eval_recs)
 
     results = []
     code, seconds, vram, ram = run_monitored(
@@ -113,7 +129,7 @@ def main() -> int:
     results.append(("train", code, seconds, vram, ram))
     if code == 0:
         code, seconds, vram, ram = run_monitored(
-            [binary, "--input", eval_bin, "--output", os.path.join(workdir, "preds.txt")]
+            [binary, "--input", eval_bin, "--output", preds_txt]
         )
         results.append(("eval", code, seconds, vram, ram))
 
@@ -124,8 +140,22 @@ def main() -> int:
         )
         ok = ok and code == 0 and seconds < LIMIT_SECONDS
         ok = ok and vram < LIMIT_VRAM_MIB and ram < LIMIT_RAM_MIB
-    print("вердикт:", "в лимитах" if ok else "ПРЕВЫШЕНИЕ ЛИМИТОВ")
-    return 0 if ok else 1
+    print("лимиты:", "в порядке" if ok else "ПРЕВЫШЕНИЕ ЛИМИТОВ")
+
+    quality_ok = False
+    if results[-1][1] == 0:
+        accuracy, const_accuracy, const_class, quality_ok = quality(
+            train_recs, eval_recs, preds_txt
+        )
+        verdict = "проходит" if quality_ok else "ПАДАЕТ"
+        print(
+            f"качество: top-1 {100 * accuracy:.1f}% против константы "
+            f"{100 * const_accuracy:.1f}% (класс {const_class}): "
+            f"ошибка {100 * (1 - accuracy):.1f}% "
+            f"<= 20% * {100 * (1 - const_accuracy):.1f}% "
+            f"= {20 * (1 - const_accuracy):.1f}% — {verdict}"
+        )
+    return 0 if ok and quality_ok else 1
 
 
 if __name__ == "__main__":

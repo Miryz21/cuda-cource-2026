@@ -15,6 +15,7 @@
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>  // CUDA 13: exclusive_scan живёт в scan.h
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -113,17 +114,21 @@ void CheckGradient(
     const char *name, const std::vector<float> &grad,
     const std::vector<float> &values,
     const std::function<float(const std::vector<float> &)> &loss) {
+  float max_error = 0.0f;
   for (std::size_t i = 0; i < values.size(); ++i) {
     std::vector<float> plus = values;
     std::vector<float> minus = values;
     plus[i] += fd_step;
     minus[i] -= fd_step;
     const float numeric = (loss(plus) - loss(minus)) / (2.0f * fd_step);
-    if (std::fabs(numeric - grad[i]) > fd_tol) {
+    const float error = std::fabs(numeric - grad[i]);
+    max_error = std::max(max_error, error);
+    if (error > fd_tol) {
       FailGradient(name, i, numeric, grad[i]);
     }
   }
-  std::printf("PASS: градиент %s против FD\n", name);
+  std::printf("PASS: градиент %s против FD (макс. ошибка %.2e, допуск %.0e)\n",
+              name, max_error, fd_tol);
 }
 
 void DumpFloats(const char *tag, const std::vector<float> &values) {
