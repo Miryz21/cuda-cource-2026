@@ -85,7 +85,9 @@ int WriteErrorList(const Dataset &ds, const std::vector<int> &preds,
 }
 
 // Forward по всему датасету кусками по eval_chunk; предсказания в порядке
-// входа. pixels — хост-буфер пикселей (stride 3072 байта на запись).
+// входа. Пиксели переводятся на GPU кусками вместе с forward: весь датасет
+// в VRAM не держим, иначе VRAM растёт с размером набора и упирается в лимит
+// раннера. pixels — хост-буфер пикселей (stride 3072 байта на запись).
 // Код: 0 — успех, 1 — ошибка CUDA.
 int PredictDataset(Network &net, const std::uint8_t *pixels, std::size_t count,
                    std::vector<int> *preds) {
@@ -93,18 +95,18 @@ int PredictDataset(Network &net, const std::uint8_t *pixels, std::size_t count,
   if (count == 0) {
     return 0;
   }
-  DeviceBuffer<std::uint8_t> d_pixels(count * pixel_stride);
-  CUDA_CHECK(cudaMemcpy(d_pixels.Get(), pixels, count * pixel_stride,
-                        cudaMemcpyHostToDevice));
+  DeviceBuffer<std::uint8_t> d_chunk(eval_chunk * pixel_stride);
   DeviceBuffer<float> d_batch_in(eval_chunk * pixel_stride);
   DeviceBuffer<int> d_preds(eval_chunk);
   for (std::size_t offset = 0; offset < count; offset += eval_chunk) {
     const std::size_t size = std::min(eval_chunk, count - offset);
+    CUDA_CHECK(cudaMemcpy(d_chunk.Get(), pixels + offset * pixel_stride,
+                          size * pixel_stride, cudaMemcpyHostToDevice));
     if (EnsureBatchSize(net, size) != 0) {
       return 1;
     }
-    if (PrepareBatch(d_pixels.Get() + offset * pixel_stride, nullptr, nullptr,
-                     false, size, d_batch_in.Get()) != 0 ||
+    if (PrepareBatch(d_chunk.Get(), nullptr, nullptr, false, size,
+                     d_batch_in.Get()) != 0 ||
         ForwardNetwork(net, d_batch_in.Get()) != 0) {
       return 1;
     }

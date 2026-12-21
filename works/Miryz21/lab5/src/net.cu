@@ -345,6 +345,10 @@ int ResizeNetwork(Network *net, std::size_t batch) {
   net->dlin1n = DeviceBuffer<float>(batch * lin1_out);
   net->dlin2 = DeviceBuffer<float>(batch * lin2_out);
   net->batch = batch;
+  // Старый workspace освобождаем до нового: иначе при пересоздании (хвостовой
+  // батч в эпохе) старый и новый сосуществуют, и пик VRAM подскакивает на
+  // размер workspace (десятки МиБ при батче 64).
+  net->workspace = DeviceBuffer<char>();
   if (CreateDescriptors(net, batch) != 0 ||
       QueryWorkspace(net, &net->workspace_bytes) != 0) {
     return 1;
