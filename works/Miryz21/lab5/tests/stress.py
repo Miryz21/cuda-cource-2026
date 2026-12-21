@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Стресс-тест submission против лимитов раннера lab5: <60 с на вызов,
 <512 МиБ VRAM, 1024 МиБ RAM. Генерирует синтетический датасет (100 классов —
-learnable-узоры 4x4 с шумом и оттенками), запускает train и eval, опрашивает
-nvidia-smi и /proc, печатает пики и вердикт по лимитам.
+learnable-узоры 4x4 с шумом и оттенками; train и eval с разными зернами),
+запускает train и eval, опрашивает nvidia-smi и /proc, печатает пики и
+вердикт по лимитам.
 
 Запуск (LD_LIBRARY_PATH должен указывать на библиотеки cuDNN и CUDA):
     LD_LIBRARY_PATH=<cudnn>/lib:/usr/local/cuda/lib64 \
@@ -100,8 +101,10 @@ def main() -> int:
     train_bin = os.path.join(workdir, "train.bin")
     eval_bin = os.path.join(workdir, "eval.bin")
     checkpoint = os.path.join(workdir, "model.ckpt")
-    for path, size in ((train_bin, count), (eval_bin, count // 2)):
-        write_dataset(path, size, 42)
+    write_dataset(train_bin, count, 42)
+    # Eval — независимая выборка: при общем зерне eval оказывается
+    # подмножеством train и «качество» меряет запоминание, а не обобщение.
+    write_dataset(eval_bin, count // 2, 7)
 
     results = []
     code, seconds, vram, ram = run_monitored(
