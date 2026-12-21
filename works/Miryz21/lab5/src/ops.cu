@@ -241,6 +241,41 @@ __global__ void ScatterMaskKernel(const int *mask, std::size_t n,
   out[block_ex[block_id] + tile_ex[i]] = static_cast<int>(i);
 }
 
+// Рабочие буферы exclusive scan маски: префиксы внутри тайла, суммы блоков,
+// префиксы между блоками и итоговое число единиц.
+struct ScanWorkspace {
+  DeviceBuffer<int> tile_ex;
+  DeviceBuffer<int> block_sums;
+  DeviceBuffer<int> block_ex;
+  DeviceBuffer<int> total;
+};
+
+// Scan-фаза компакции: двухфазный exclusive scan маски — scan внутри тайлов
+// и scan сумм блоков. Префиксы внутри тайлов пишет в tile_ex, префиксы между
+// блоками в block_ex, итоговое число единиц в total.
+int ExclusiveScanMask(const int *mask, std::size_t n, std::size_t n_blocks,
+                      ScanWorkspace &ws) {
+  ScanMaskKernel<<<n_blocks, scan_block, scan_block * sizeof(int)>>>(
+      mask, n, ws.tile_ex.Get(), ws.block_sums.Get());
+  CUDA_CHECK(cudaGetLastError());
+  ScanBlocksKernel<<<1, n_blocks, n_blocks * sizeof(int)>>>(
+      ws.block_sums.Get(), static_cast<int>(n_blocks), ws.block_ex.Get(),
+      ws.total.Get());
+  CUDA_CHECK(cudaGetLastError());
+  return 0;
+}
+
+// Scatter-фаза компакции: перекладывает индексы элементов маски, равных 1,
+// в позиции, вычисленные scan-фазой; число блоков то же, что в scan-фазе.
+int ScatterMaskIndices(std::size_t n, const int *mask, const ScanWorkspace &ws,
+                       int *out) {
+  const std::size_t n_blocks = (n + scan_block - 1) / scan_block;
+  ScatterMaskKernel<<<n_blocks, scan_block>>>(mask, n, ws.tile_ex.Get(),
+                                              ws.block_ex.Get(), out);
+  CUDA_CHECK(cudaGetLastError());
+  return 0;
+}
+
 }  // namespace
 
 int LayerNormForward(const float *x, const float *gamma, const float *beta,
@@ -304,27 +339,21 @@ int CompactByMask(const int *mask, std::size_t n, CompactResult *result) {
   if (n_blocks > max_scan_blocks) {
     return 1;  // предел описан в заголовке и README
   }
-  DeviceBuffer<int> tile_ex(n);
-  DeviceBuffer<int> block_sums(n_blocks);
-  DeviceBuffer<int> block_ex(n_blocks);
-  DeviceBuffer<int> total(1);
-  ScanMaskKernel<<<n_blocks, scan_block, scan_block * sizeof(int)>>>(
-      mask, n, tile_ex.Get(), block_sums.Get());
-  CUDA_CHECK(cudaGetLastError());
-  ScanBlocksKernel<<<1, n_blocks, n_blocks * sizeof(int)>>>(
-      block_sums.Get(), static_cast<int>(n_blocks), block_ex.Get(),
-      total.Get());
-  CUDA_CHECK(cudaGetLastError());
+  ScanWorkspace ws{DeviceBuffer<int>(n), DeviceBuffer<int>(n_blocks),
+                   DeviceBuffer<int>(n_blocks), DeviceBuffer<int>(1)};
+  if (ExclusiveScanMask(mask, n, n_blocks, ws) != 0) {
+    return 1;
+  }
   int count = 0;
   CUDA_CHECK(
-      cudaMemcpy(&count, total.Get(), sizeof(int), cudaMemcpyDeviceToHost));
+      cudaMemcpy(&count, ws.total.Get(), sizeof(int), cudaMemcpyDeviceToHost));
   result->count = static_cast<std::size_t>(count);
   if (count == 0) {
-    return 0;  // список пуст,scatter не нужен
+    return 0;  // список пуст, scatter не нужен
   }
   result->indices = DeviceBuffer<int>(result->count);
-  ScatterMaskKernel<<<n_blocks, scan_block>>>(
-      mask, n, tile_ex.Get(), block_ex.Get(), result->indices.Get());
-  CUDA_CHECK(cudaGetLastError());
+  if (ScatterMaskIndices(n, mask, ws, result->indices.Get()) != 0) {
+    return 1;
+  }
   return 0;
 }
