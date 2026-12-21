@@ -23,10 +23,10 @@
 
 #include "common.cuh"
 #include "config.h"
-#include "data.cuh"
+#include "io.cuh"
 #include "net.cuh"
+#include "ops.cuh"
 #include "prepare.cuh"
-#include "softmax_ce.cuh"
 
 namespace {
 

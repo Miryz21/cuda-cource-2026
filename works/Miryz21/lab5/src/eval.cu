@@ -11,13 +11,12 @@
 #include <iostream>
 #include <vector>
 
-#include "checkpoint.cuh"
 #include "common.cuh"
-#include "compact.cuh"
 #include "config.h"
-#include "data.cuh"
 #include "eval.cuh"
+#include "io.cuh"
 #include "net.cuh"
+#include "ops.cuh"
 #include "prepare.cuh"
 
 namespace {

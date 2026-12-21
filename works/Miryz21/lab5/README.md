@@ -37,11 +37,11 @@ coarse-метка (0–19), fine-метка (0–99), затем плоскос�
 
 ### Собственные операции
 
-- **LayerNorm** (`src/layernorm.cu`): forward сохраняет построчные mean и
+- **LayerNorm** (`src/ops.cu`): forward сохраняет построчные mean и
   1/sqrt(var+eps), backward — стандартные формулы для dx, dgamma, dbeta.
-- **Softmax + cross-entropy** (`src/softmax_ce.cu`): почстрочный loss с
+- **Softmax + cross-entropy** (`src/ops.cu`): почстрочный loss с
   вычитанием максимума для устойчивости; backward — (softmax − onehot)/batch.
-- **Exclusive scan + scatter** (`src/compact.cu`): `CompactByMask` при eval
+- **Exclusive scan + scatter** (`src/ops.cu`): `CompactByMask` при eval
   сжимает индексы ошибок в список `--errors-out` (префиксная сумма маски и
   расстановка по префиксам).
 - **Ядра обучения**: fusion bias+ReLU после свёрток, добавление смещений,
@@ -112,14 +112,15 @@ cmake --build build --target submission
 
 ## Проверка корректности
 
-- `tests/run_tests.sh` — численные тесты: `test_ops` (градиенты LayerNorm и
-  softmax/CE против конечных разностей), `test_compact` (exclusive scan и
-  scatter против thrust), `test_prepare` (выборка, нормализация, crop+flip
-  против CPU-эталона, включая граничные смещения), `test_net` (forward и
-  backward сети, DUMP-строки для сверки с torch).
-- `tests/check_ops_torch.py` и `tests/check_net_torch.py` — сверка операций и
-  всей сети с torch при одинаковых входах и весах: активации, loss, градиенты
-  и веса после одного шага SGD.
+- `tests/run_tests.sh` — численные тесты одним бинарником `test_lab5`
+  (наборы аргументами): `ops` (градиенты LayerNorm и softmax/CE против
+  конечных разностей), `compact` (exclusive scan и scatter против thrust),
+  `prepare` (выборка, нормализация, crop+flip против CPU-эталона, включая
+  граничные смещения), `net` (forward и backward сети, DUMP-строки для
+  сверки с torch).
+- `tests/check_torch.py` — сверка с torch при одинаковых входах и весах
+  (`ops`, `net` или всё сразу): активации, loss, градиенты и веса после
+  одного шага.
 - `tests/test_cli.sh` — 21 сценарий CLI с настоящим чекпоинтом: коды
   возврата, конфликты `--output`, битые и пустые входные файлы и чекпоинт.
 - Переобучение подвыборки (демонстрация, что пайплайн обучения работает):
@@ -197,13 +198,13 @@ torch (включён по умолчанию); сам torch между прог
 
 ### Лимиты раннера и качество на синтетике
 
-Синтетический датасет (`tests/stress/gen_synthetic.py`: 100 классов —
-learnable-узоры 4×4 с шумом и оттенками): 1024 записи train, 512 — eval.
-Замеры `nvidia-smi` и `/proc` с опросом 10 раз в секунду:
+Синтетический датасет (`tests/stress.py`: 100 классов — learnable-узоры 4×4
+с шумом и оттенками): 1024 записи train, 512 — eval. Замеры `nvidia-smi` и
+`/proc` с опросом 10 раз в секунду:
 
 ```bash
 LD_LIBRARY_PATH=<префикс cuDNN>/lib:/usr/local/cuda/lib64 \
-  python3 tests/stress/run_stress.py ./build/submission 1024
+  python3 tests/stress.py ./build/submission 1024
 ```
 
 | Вызов | Время | VRAM пик | RSS пик |

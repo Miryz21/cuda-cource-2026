@@ -14,9 +14,8 @@
 #include <vector>
 
 #include "config.h"
-#include "layernorm.cuh"
 #include "net.cuh"
-#include "softmax_ce.cuh"
+#include "ops.cuh"
 
 #define CUDNN_CHECK(call)                                                      \
   if (const cudnnStatus_t status_ = (call); status_ != CUDNN_STATUS_SUCCESS) { \

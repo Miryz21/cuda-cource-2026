@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Стресс-тест submission против лимитов раннера lab5: <60 с на вызов,
-<512 МиБ VRAM, 1024 МиБ RAM. Генерирует синтетический датасет
-(gen_synthetic.py), запускает train и eval, опрашивает nvidia-smi и /proc,
-печатает пики и вердикт по лимитам.
+<512 МиБ VRAM, 1024 МиБ RAM. Генерирует синтетический датасет (100 классов —
+learnable-узоры 4x4 с шумом и оттенками), запускает train и eval, опрашивает
+nvidia-smi и /proc, печатает пики и вердикт по лимитам.
 
 Запуск (LD_LIBRARY_PATH должен указывать на библиотеки cuDNN и CUDA):
     LD_LIBRARY_PATH=<cudnn>/lib:/usr/local/cuda/lib64 \
-    python3 tests/stress/run_stress.py <bin> <число записей train>
+    python3 tests/stress.py <bin> <число записей train>
 """
 
 import os
@@ -15,10 +15,50 @@ import sys
 import tempfile
 import time
 
+import numpy as np
+
 LIMIT_SECONDS = 60.0
 LIMIT_VRAM_MIB = 512.0
 LIMIT_RAM_MIB = 1024.0
-HERE = os.path.dirname(os.path.abspath(__file__))
+RECORD_SIZE = 3074
+IMAGE_SIZE = 32
+
+
+def smooth_pattern(rng: np.random.Generator) -> np.ndarray:
+    """Низкочастотный узор: интерполяция случайной сетки 4x4 до 32x32."""
+    coarse = rng.random((4, 4))
+    # Двукратная билинейная интерполяция: 4x4 -> 8x8 -> ... -> 32x32.
+    pattern = coarse
+    while pattern.shape[0] < IMAGE_SIZE:
+        pattern = np.repeat(np.repeat(pattern, 2, axis=0), 2, axis=1)
+        pattern = (pattern[:-1, :-1] + pattern[1:, :-1] + pattern[:-1, 1:] + pattern[1:, 1:]) / 4.0
+        # Возвращаем размер: после усреднения меньше на 1 по осям.
+        pattern = np.pad(pattern, ((0, 1), (0, 1)), mode="edge")
+    return pattern
+
+
+def make_record(rng: np.random.Generator, fine: int) -> bytes:
+    """Запись CIFAR-100: coarse-метка, fine-метка, плоскости R, G, B."""
+    pattern = smooth_pattern(rng)
+    noise = rng.normal(0.0, 0.15, (IMAGE_SIZE, IMAGE_SIZE))
+    gray = np.clip(pattern + noise, 0.0, 1.0)
+    # Три канала: узор + сдвиги оттенка, чтобы класс был виден и по цвету.
+    channels = [
+        np.clip(gray * tint, 0, 1)
+        for tint in (1.0, 0.6 + 0.4 * ((fine // 10) % 2), 0.6 + 0.4 * (fine % 2))
+    ]
+    coarse = fine // 5  # 0..19, как у настоящих CIFAR-100
+    return bytes([coarse, fine]) + b"".join(
+        (channel * 255).astype(np.uint8).tobytes() for channel in channels
+    )
+
+
+def write_dataset(path: str, count: int, seed: int) -> None:
+    """Пишет count записей синтетики в path; классы чередуются i % 100."""
+    rng = np.random.default_rng(seed)
+    with open(path, "wb") as out:
+        for i in range(count):
+            out.write(make_record(rng, i % 100))
 
 
 def poll_once(pid: int, peak: dict) -> None:
@@ -53,7 +93,7 @@ def run_monitored(argv: list) -> tuple:
 
 def main() -> int:
     if len(sys.argv) != 3:
-        print("использование: run_stress.py <bin> <число записей train>")
+        print("использование: stress.py <bin> <число записей train>")
         return 2
     binary, count = sys.argv[1], int(sys.argv[2])
     workdir = tempfile.mkdtemp(prefix="lab5_stress_")
@@ -61,11 +101,7 @@ def main() -> int:
     eval_bin = os.path.join(workdir, "eval.bin")
     checkpoint = os.path.join(workdir, "model.ckpt")
     for path, size in ((train_bin, count), (eval_bin, count // 2)):
-        subprocess.run(
-            [sys.executable, os.path.join(HERE, "gen_synthetic.py"), path, str(size), "42"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        write_dataset(path, size, 42)
 
     results = []
     code, seconds, vram, ram = run_monitored(

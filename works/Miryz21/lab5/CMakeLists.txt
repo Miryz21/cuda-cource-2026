@@ -21,12 +21,9 @@ endif()
 add_executable(
   submission
   src/main.cu
-  src/data.cu
-  src/layernorm.cu
-  src/softmax_ce.cu
-  src/compact.cu
+  src/io.cu
+  src/ops.cu
   src/net.cu
-  src/checkpoint.cu
   src/prepare.cu
   src/train.cu
   src/eval.cu)

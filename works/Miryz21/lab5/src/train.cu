@@ -13,13 +13,12 @@
 #include <random>
 #include <vector>
 
-#include "checkpoint.cuh"
 #include "common.cuh"
 #include "config.h"
-#include "data.cuh"
+#include "io.cuh"
 #include "net.cuh"
+#include "ops.cuh"
 #include "prepare.cuh"
-#include "softmax_ce.cuh"
 #include "train.cuh"
 
 namespace {
