@@ -298,15 +298,15 @@ int QueryWorkspace(Network *net, std::size_t *bytes) {
     size_t size = 0;
     CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
         net->cudnn, net->conv_x[i], net->conv_w[i], net->conv_desc[i],
-        net->conv_y[i], net->fwd_algo, &size));
+        net->conv_y[i], net->fwd_algo[i], &size));
     max_bytes = size > max_bytes ? size : max_bytes;
     CUDNN_CHECK(cudnnGetConvolutionBackwardFilterWorkspaceSize(
         net->cudnn, net->conv_x[i], net->conv_y[i], net->conv_desc[i],
-        net->conv_w[i], net->bwd_filter_algo, &size));
+        net->conv_w[i], net->bwd_filter_algo[i], &size));
     max_bytes = size > max_bytes ? size : max_bytes;
     CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
         net->cudnn, net->conv_w[i], net->conv_y[i], net->conv_desc[i],
-        net->conv_x[i], net->bwd_data_algo, &size));
+        net->conv_x[i], net->bwd_data_algo[i], &size));
     max_bytes = size > max_bytes ? size : max_bytes;
   }
   *bytes = max_bytes;
@@ -448,14 +448,14 @@ int BackwardConvPart(Network &net, std::size_t batch) {
     const float *in = i == 0 ? net.input.Get() : StageOut(net, i - 1);
     CUDNN_CHECK(cudnnConvolutionBackwardFilter(
         net.cudnn, &alpha, net.conv_x[i], in, net.conv_y[i], net.dconv[i].Get(),
-        net.conv_desc[i], net.bwd_filter_algo, net.workspace.Get(),
+        net.conv_desc[i], net.bwd_filter_algo[i], net.workspace.Get(),
         net.workspace_bytes, &beta, net.conv_w[i],
         net.grads.Get() + net.seg_off[2 * i]));
     if (i > 0) {
       CUDNN_CHECK(cudnnConvolutionBackwardData(
           net.cudnn, &alpha, net.conv_w[i],
           net.params.Get() + net.seg_off[2 * i], net.conv_y[i],
-          net.dconv[i].Get(), net.conv_desc[i], net.bwd_data_algo,
+          net.dconv[i].Get(), net.conv_desc[i], net.bwd_data_algo[i],
           net.workspace.Get(), net.workspace_bytes, &beta, net.conv_x[i],
           StageGrad(net, i - 1)));
     }
@@ -530,9 +530,9 @@ int ForwardNetwork(Network &net, const float *x) {
     const float *in = i == 0 ? net.input.Get() : StageOut(net, i - 1);
     CUDNN_CHECK(cudnnConvolutionForward(
         net.cudnn, &alpha, net.conv_x[i], in, net.conv_w[i],
-        net.params.Get() + net.seg_off[2 * i], net.conv_desc[i], net.fwd_algo,
-        net.workspace.Get(), net.workspace_bytes, &beta, net.conv_y[i],
-        net.conv[i].Get()));
+        net.params.Get() + net.seg_off[2 * i], net.conv_desc[i],
+        net.fwd_algo[i], net.workspace.Get(), net.workspace_bytes, &beta,
+        net.conv_y[i], net.conv[i].Get()));
     const std::size_t plane =
         static_cast<std::size_t>(conv_size[i]) * conv_size[i];
     const std::size_t total = batch * conv_filters[i] * plane;

@@ -73,12 +73,31 @@ struct Network {
   cudnnTensorDescriptor_t pool_y[5] = {};
   cudnnConvolutionDescriptor_t conv_desc[5] = {};
   cudnnPoolingDescriptor_t pool_desc[5] = {};
-  cudnnConvolutionFwdAlgo_t fwd_algo =
-      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
-  cudnnConvolutionBwdFilterAlgo_t bwd_filter_algo =
-      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
-  cudnnConvolutionBwdDataAlgo_t bwd_data_algo =
-      CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
+  // Алгоритмы свёрток подобраны бенчмарком всех детерминированных algo
+  // по слоям (батч 64, целевой GPU): Winograd non-fused выигрывает у
+  // IMPLICIT_PRECOMP_GEMM на 1.5–2× на слоях 2–4 во всех направлениях.
+  // Для слоя 1 (ядро 5×5) Winograd forward даёт относительную ошибку
+  // активаций 2.2e-3 — выше допуска сверки с torch — поэтому там остаётся
+  // GEMM; backward-ошибки всех algo на два порядка ниже допуска. Значения
+  // зафиксированы — выбор по времени на лету сделал бы чекпоинт неделивым.
+  cudnnConvolutionFwdAlgo_t fwd_algo[5] = {
+      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM,
+      CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED};
+  cudnnConvolutionBwdFilterAlgo_t bwd_filter_algo[5] = {
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1,
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED};
+  cudnnConvolutionBwdDataAlgo_t bwd_data_algo[5] = {
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_1,
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED,
+      CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED};
   std::size_t workspace_bytes = 0;
   DeviceBuffer<char> workspace;
 };
