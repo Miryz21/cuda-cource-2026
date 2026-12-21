@@ -442,8 +442,8 @@ git worktree add /tmp/lab5_pre 6657384
 cd /tmp/lab5_pre/works/Miryz21/lab5 && mkdir -p build
 nvcc -O3 -DNDEBUG -std=c++17 -arch=native -Iinclude \
   -I"$CUDNN_ROOT/include" -L"$CUDNN_ROOT/lib" -I"$CUDA_HOME/include/cccl" \
-  tests/profile_step.cu src/data.cu src/net.cu src/layernorm.cu \
-  src/softmax_ce.cu src/prepare.cu -o build/profile_step -lcudnn -lcublas
+  tests/profile_step.cu src/io.cu src/net.cu src/ops.cu src/prepare.cu \
+  -o build/profile_step -lcudnn -lcublas
 LD_LIBRARY_PATH="$CUDNN_ROOT/lib:$CUDA_HOME/lib64" \
   ./build/profile_step <каталог lab5>/data/train.bin 200 64 \
   | tee /tmp/profile_before.txt
